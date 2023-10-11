@@ -3,7 +3,7 @@ import re
 
 from flask import request, make_response, Response, json, session
 from flask.views import MethodView
-from werkzeug.user_agent import UserAgent
+from user_agents import parse
 
 from components.forms.csrf import csrf_validate, csrf_generate
 from utils.jwt_utils import generate_access_token, generate_refresh_token, validateRefreshToken
@@ -82,13 +82,17 @@ class LoginPage(MethodView):
         access_token: str = generate_access_token(userinfo)
         refresh_token: str = generate_refresh_token(userinfo)
 
-        # запись IP, OS, browser, дата и время авторизации         
+        # запись IP, OS, browser, дата и время авторизации  
+        device = parse(request.headers.get('User-Agent'))  
+
+        _os =  device.os.family + " " + device.os.version
+        _browser = device.browser.family + " " + device.browser.version
         user_device: dict = {
             "IP": request.remote_addr,
-            "OS": UserAgent.platform,
-            "Browser": UserAgent.browser
+            "OS": _os,
+            "Browser": _browser
         }
-        print (user_device)
+        print (_browser)
 
         # Передаем access-token уведомляем фронт об успехе
         session.pop('authorization_attempts', None)

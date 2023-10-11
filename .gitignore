@@ -1,0 +1,6 @@
+venv
+.env
+*.log
+*.scss
+
+__pycache__/

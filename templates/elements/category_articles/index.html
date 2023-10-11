@@ -1,0 +1,17 @@
+{% macro post(id, title, description, image, category, author, date, slug, commentaries_count) %}
+<article data-id="{{id}}" class="c-post">
+    <div class="c-post__image">
+        <img src="{{ image }}" alt="{{ title }}">
+    </div>
+    <div class="c-post__category"><a href="/category/{{ category }}">{{category}}</a></div>
+    <h3 class="c-post__title">{{ title }}</h3>
+    <p class="c-post__description">{{ description }}</p>
+    <div class="c-post__link">
+        <a href="/posts/{{ slug }}">Read more</a>
+    </div>
+    <div class="c-post__footer">
+        <span>{{ date }} <a href="/users/{{ author }}">{{ author }}</a></span>
+        <span>{{ commentaries_count }}</span>
+    </div>
+</article>
+{% endmacro %}

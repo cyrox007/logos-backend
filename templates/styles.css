@@ -1,0 +1,10 @@
+{% include '^core/common.css' %}
+
+{% include '^shared/header/style.css' %}
+{% include '^shared/footer/style.css' %}
+
+{% include 'main_page/style.css' %}
+{% include 'elements/last_articles/style.css' %}
+{% include 'elements/category_articles/style.css' %}
+
+{% include 'auth/registration/style.css' %}

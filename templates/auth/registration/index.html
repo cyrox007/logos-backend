@@ -1,0 +1,93 @@
+{% extends '^core/base.html' %}
+
+{% set title = "Регистрация" %}
+
+{% block content %}
+
+<section class="registration">
+    <div class="container">
+        <div class="registration__wrapper">
+            <h1>Форма регистрации</h1>
+            <p>* - поля отмеченные звездочкой обязательны для заполнения</p>
+            <form action="" method="post" class="registration__form" id="registration-form">
+                <!--  -->
+                <input type="hidden" id="iphash" name="ip-hash" value="{{ data.iphash }}">
+                <input type="hidden" id="request-tokent" name="request-tokent" value="{{ data.requestToken }}">
+                <input type="hidden" id="sig" name="sig" value="{{ data.sig }}">
+                <!--  -->
+                <div class="registration__form_group">
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Фамилия <span>*</span></p>
+                        <input type="text" name="last-name" id="last-name" class="registration__form_input" required>
+                    </div>
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Имя <span>*</span></p>
+                        <input type="text" name="first-name" id="first-name" class="registration__form_input" required>
+                    </div>
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Отчество <span>*</span></p>
+                        <input type="text" name="patronymic" id="patronymic" class="registration__form_input" required>
+                    </div>
+                </div>
+                <div class="registration__form_group">
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">E-mail <span>*</span></p>
+                        <input type="email" name="email" id="email" class="registration__form_input" required>
+                    </div>
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Телефон <span>*</span></p>
+                        <input type="tel" name="phone" id="phone" class="registration__form_input" required>
+                    </div>
+                </div>
+                <div class="registration__form_group">
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Пароль <span>*</span></p>
+                        <input type="password" name="password" id="password" class="registration__form_input" required>
+                    </div>
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Повторите пароль <span>*</span></p>
+                        <input type="password" name="r_password" id="r_password" class="registration__form_input" required>
+                    </div>
+                </div>
+                <div class="registration__form_row">
+                    <label for="is-monc">Монашеский постриг</label>
+                    <input type="checkbox" name="is-monc" id="is-monc">
+                </div>
+                <div class="registration__form_row" id="monc-name-field">
+                    <p class="registration__form_label">Имя в постриге</p>
+                    <input type="text" name="monc-name" id="monc-name" class="registration__form_input">
+                </div>
+                <div class="registration__form_row">
+                    <label for="holy-orders">Сан</label>
+                    <input type="checkbox" name="holy-orders" id="holy-orders">
+                </div>
+                <div class="registration__form_row" id="holy-orders-field">
+                    <p class="registration__form_label">Укажите ваш сан</p>
+                    <select name="holy-orders-list" id="holy-orders-list" class="registration__form_select">
+                        
+                    </select>
+                </div>
+                <div class="registration__form_group">
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Страна</p>
+                        <input type="text" name="country" id="country" class="registration__form_input">
+                    </div>
+                    <div class="registration__form_row">
+                        <p class="registration__form_label">Город</p>
+                        <input type="text" name="city" id="city" class="registration__form_input">
+                    </div>
+                </div>
+                <div class="registration__form_errors">
+                    <ul>
+
+                    </ul>
+                </div>
+                <button id="btn-submit" type="submit">Зарегестрироваться</button>                
+            </form>
+        </div>
+    </div>
+</section>
+<script>
+    {% include 'auth/registration/script.js' %}
+</script>
+{% endblock %}

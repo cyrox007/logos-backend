@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} | Logos</title>
+    
+    {% include '^core/head.html' %}
+
+    <style>
+        {% include 'styles.css' %}
+    </style>
+    <script>
+        {% include 'scripts.js' %}
+    </script>
+</head>
+<body>
+    {% include '^shared/header/index.html' %}
+    
+    {% block content %}{% endblock %}
+    
+    {% include '^shared/footer/index.html' %}
+</body>
+</html>

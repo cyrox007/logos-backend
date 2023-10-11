@@ -1,0 +1,17 @@
+{% macro post(id, title, description, image, category, slug) %}
+<article data-id="{{id}}" class="main-article">
+    <div class="main-article--preview">
+        <img src="{{ images }}" alt="{{ title }}">
+    </div>
+    <div class="main-article__body">
+        <div class="main-article__body--category">
+            <a href="/category/{{ category }}">{{ category }}</a>
+        </div>
+        <h2>{{ title }}</h2>
+        <p>{{ description }}</p>
+        <div class="main-article__body--link">
+            <a href="/posts/{{ slug }}">Read more</a>
+        </div>
+    </div>
+</article>
+{% endmacro %}

@@ -1,0 +1,176 @@
+{% extends '^core/base.html' %}
+{% set title = 'Главная' %}
+{% set description = 'Описание' %}
+
+{% import 'elements/last_articles/index.html' as last_articles_macro %}
+{% import 'elements/category_articles/index.html' as category_articles_macro %}
+{% set last_posts = [
+        {
+            'id': 1,
+            'image': '',
+            'title': 'Title article',
+            'category': 'default',
+            'description': 'Lorem ipsum dolor, sit amet consectetur adipisicing elit. Voluptate nihil architecto dolorum nemo, adipisci enim error assumenda consequuntur ducimus veniam eveniet atque! Blanditiis.',
+            'slug': '/post/title_article',
+        },
+        {
+            'id': 1,
+            'image': '',
+            'title': 'Title article',
+            'category': 'default',
+            'description': 'Lorem ipsum dolor, sit amet consectetur adipisicing elit. Voluptate nihil architecto dolorum nemo, adipisci enim error assumenda consequuntur ducimus veniam eveniet atque! Blanditiis.',
+            'slug': '/post/title_article',
+        },
+        {
+            'id': 1,
+            'image': '',
+            'title': 'Title article',
+            'category': 'default',
+            'description': 'Lorem ipsum dolor, sit amet consectetur adipisicing elit. Voluptate nihil architecto dolorum nemo, adipisci enim error assumenda consequuntur ducimus veniam eveniet atque! Blanditiis.',
+            'slug': '/post/title_article',
+        }
+    ] %}
+
+{% set posts = [
+        {
+            'id': 1,
+            'category': 'default',
+            'content': [
+                {
+                    'id': 1,
+                    'title': 'Post title',
+                    'category': 'default',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 2,
+                    'title': 'Post title',
+                    'category': 'default',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 3,
+                    'title': 'Post title',
+                    'category': 'default',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 4,
+                    'title': 'Post title',
+                    'category': 'default',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                }
+            ]
+        },
+        {
+            'id': 2,
+            'category': 'last',
+            'content': [
+                {
+                    'id': 5,
+                    'title': 'Post title',
+                    'category': 'last',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 6,
+                    'title': 'Post title',
+                    'category': 'last',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 7,
+                    'title': 'Post title',
+                    'category': 'last',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                },
+                {
+                    'id': 8,
+                    'title': 'Post title',
+                    'category': 'last',
+                    'description': 'Lorem ipsum dolor sit amet, consectetur adipisicing elit. Aperiam ab itaque temporibus dolorem nisi qui nulla modi blanditiis voluptatum. Dicta sed, cumque praesentium deserunt aliquam accusantium saepe labore ea.',
+                    'slug': 'post_title',
+                    'date': '12 июня 2023',
+                    'author': 'admin',
+                    'comm_count': 52
+                }
+            ]
+        }
+    ] %}
+
+{% block content %}
+<section class="last-articles">
+    <div class="container">
+        <div class="last-articles__wrapper">
+            {% for post in last_posts[0:3] %}
+                <div class="last-articles__item">
+                    {{ last_articles_macro.post(
+                        post.id,
+                        post.title,
+                        post.description,
+                        post.image,
+                        post.category, 
+                        post.slug
+                    ) }}
+                </div>
+            {% endfor %}
+        </div>
+    </div>
+</section>
+<section class="category-articles">
+    <div class="container content">
+        <div class="category-articles__wrapper">
+            {% for post_category in posts %}
+                <div data-category="{{ post_category.category }}" class="category-articles__category">
+                    {% for post in post_category.content[0:4] %}
+                        <div class="category-articles__item">
+                            {{ category_articles_macro.post(
+                                post.id,
+                                post.title,
+                                post.description,
+                                post.image,
+                                post_category.category,
+                                post.author,
+                                post.date,
+                                post.slug,
+                                post.comm_count
+                            ) }}
+                        </div>
+                    {% endfor %}
+                </div>
+            {% endfor %}
+        </div>
+        <aside class="sidebar">
+            Lorem ipsum dolor sit amet consectetur adipisicing elit. Harum rem quam totam deserunt molestias. Eveniet iste enim ut vel odit!
+        </aside>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,70 @@
+<header class="header">
+    <div class="container">
+        <div class="header__wrapper">
+            <div class="header__social">
+                <div class="header__social_b">
+                    <p>Мы в соц.сетях:</p>
+                </div>
+                
+                <div class="header__social_item">
+                    <a href="/" class="header__social_link">
+                        <i class="fa fa-vk" aria-hidden="true"></i>
+                    </a>
+                </div>
+                <div class="header__social_item">
+                    <a href="/" class="header__social_link">
+                        <i class="fa fa-vk" aria-hidden="true"></i>
+                    </a>
+                </div>
+            </div>
+            <nav class="header__navigate">
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">Главная</a>
+                </div>
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">О сайте</a>
+                </div>
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">Блог</a>
+                </div>
+            </nav>
+            <div class="header__auth">
+                <div class="header__auth_item">
+                    <a href="/" class="header__auth_link">Войти</a>
+                </div>
+                <div class="header__auth_item">
+                    <a href="{{ url_for('registration') }}" class="header__auth_link">Зарегестрироваться</a>
+                </div>
+            </div>
+            <div id="mobile-btn" class="header__mobile-btn">
+                <i class="fa fa-bars" aria-hidden="true"></i>
+            </div>
+            <nav id="mobile-nav" class="header__mobile-nav">
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">Главная</a>
+                </div>
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">О сайте</a>
+                </div>
+                <div class="header__navigate_item">
+                    <a href="/" class="header__navigate_link">Блог</a>
+                </div>
+                <hr>
+                <div class="header__auth_item">
+                    <a href="/" class="header__auth_link">Войти</a>
+                </div>
+                <div class="header__auth_item">
+                    <a href="{{ url_for('registration') }}" class="header__auth_link">Зарегестрироваться</a>
+                </div>
+            </nav>
+            <script>
+                {% include '^shared/header/script.js' %}
+            </script>
+        </div>
+    </div>
+</header>
+<section class="subheader">
+    <div class="subheader__logo">
+        <a href="/">λόγος</a>
+    </div>
+</section>

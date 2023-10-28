@@ -3,9 +3,9 @@ import re
 
 from flask import request, make_response, Response, json, session
 from flask.views import MethodView
-from user_agents import parse
 
 from components.forms.csrf import csrf_validate, csrf_generate
+from components.device.parser import user_device_parser
 from utils.jwt_utils import generate_access_token, generate_refresh_token, validateRefreshToken
 
 
@@ -26,7 +26,12 @@ class LoginPage(MethodView):
         result = request.get_json() # Получаем данные с фронта
         response: Response = make_response() # Инициализируем ответ сервера
         
-        # Получаем время начала 
+        # Получаем время начала
+        if  request.cookies.get('form-start') is None:
+            response.status_code = 403
+            response.data = json.dumps({ 'error': 'form-error' })
+            return response
+        
         enter_form_start: float = float(request.cookies.get('form-start')) 
         difference: float = time.time() - enter_form_start
         if enter_form_start is None or difference < 5:
@@ -72,6 +77,7 @@ class LoginPage(MethodView):
             authorization_attempts = int(session.get('authorization_attempts')) + 1
             session['authorization_attempts'] = authorization_attempts
             response.data = json.dumps({ 'error': 'incorrect_data' })
+            response.status_code = 403
             return response
 
         # Получение пары access-token и refresh-token
@@ -83,16 +89,15 @@ class LoginPage(MethodView):
         refresh_token: str = generate_refresh_token(userinfo)
 
         # запись IP, OS, browser, дата и время авторизации  
-        device = parse(request.headers.get('User-Agent'))  
 
-        _os =  device.os.family + " " + device.os.version
-        _browser = device.browser.family + " " + device.browser.version
-        user_device: dict = {
-            "IP": request.remote_addr,
-            "OS": _os,
-            "Browser": _browser
-        }
-        print (_browser)
+        user_device = user_device_parser(request.headers.get('User-Agent'))
+        if user_device is None:
+            response.data = json.dumps({ 'error': 'the device has not been identified' })
+            response.status_code = 403
+            return response
+
+        user_device['IP'] = request.remote_addr
+        print(user_device)
 
         # Передаем access-token уведомляем фронт об успехе
         session.pop('authorization_attempts', None)

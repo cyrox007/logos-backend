@@ -1,27 +1,36 @@
-from flask import Flask
-from flask_cors import CORS
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 
 from settings import config
 
-
-def create_app() -> Flask:
-    from views.main import routes as main_router
-    from views.auth.registration import routes as registration_router
-    from views.auth.login import routes as login_router
-    from views.security import router as security_router
+def create_app() -> FastAPI:
+    from handlers.main import routers as main_router
+    """from views.auth import router as auth_router
+    from views.profile import router as profile_router
+    from views.game_event import router as event_router """
     
-    app = Flask(__name__, static_folder='static')
-    CORS(app, resources={r"/*": {"origins": "*"}}, supports_credentials=True)
+    app = FastAPI()
+    app.mount(
+        config.STATICS_URLPATH,
+        StaticFiles(directory=config.STATICS_FILEPATH),
+        name="static"
+    )
 
-    app.config.from_mapping(
-        SECRET_KEY=config.SECRET_KEY
-    ) 
-    
+    #origins = [config.FROTEND_URL]
+
+    """ app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"]
+    ) """
+
     main_router.install(app)
-    registration_router.install(app)
-    login_router.install(app)
-    security_router.install(app)
-    
+    """ auth_router.install(app)
+    profile_router.install(app)
+    event_router.install(app) """
     return app
 
 app = create_app()

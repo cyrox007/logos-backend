@@ -1,15 +1,22 @@
 import os
 from dotenv import load_dotenv
+#from redis import Redis
 
 load_dotenv()
 class Config:
-    BASE_URL: str = os.environ.get("SERVER_HTTP_PROTOCOL") + os.environ.get("SERVER_ADDR") + ':' + os.environ.get("SERVER_PORT")
-    FROTEND_URL: str = os.environ.get("FRONTEND_HTTP_PROTOCOL") + os.environ.get("FRONTEND_ADDR") + ':' + os.environ.get("FRONTEND_PORT")
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    STATICS_FILEPATH: str = os.environ.get("STATICS_DIRNAME")
+    STATICS_URLPATH: str = '/' + str(STATICS_FILEPATH)
 
-    SECRET_KEY = os.environ.get('SECRET_KEY')
+    DB_HOST: str = os.environ.get('DB_HOST')
+    DB_PORT: int = os.environ.get('DB_PORT')
+    DB_NAME: str = os.environ.get('DB_NAME')
+    DB_USER: str = os.environ.get('DB_USER')
+    DB_PASSWORD: str = os.environ.get('DB_PASSWORD')
 
-    JWT_ACCESS_TOKEN = os.environ.get("JWT_ACCESS_TOKEN")
-    JWT_REFRESH_TOKEN = os.environ.get("JWT_REFRESH_TOKEN")
+    def database_link(self):
+        return f'postgresql://{self.DB_USER}:{self.DB_PASSWORD}@'\
+               f'{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}'
 
 
 config = Config()

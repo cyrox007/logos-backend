@@ -4,6 +4,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 class Config:
+    BASE_URL: str = os.environ.get("SERVER_HTTP_PROTOCOL") + os.environ.get("SERVER_ADDR") + ':' + os.environ.get("SERVER_PORT") 
+    FROTEND_URL: str = os.environ.get("FRONTEND_HTTP_PROTOCOL") + os.environ.get("FRONTEND_ADDR") + ':' + os.environ.get("FRONTEND_PORT") 
+    SITE_URL: str = os.environ.get("FRONTEND_HTTP_PROTOCOL") + os.environ.get("FRONTEND_ADDR") + ':' + os.environ.get("FRONTEND_PORT")
+
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
     STATICS_FILEPATH: str = os.environ.get("STATICS_DIRNAME")
     STATICS_URLPATH: str = '/' + str(STATICS_FILEPATH)

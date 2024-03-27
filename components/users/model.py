@@ -1,3 +1,5 @@
+from uuid import uuid4
+from datetime import datetime
 from sqlalchemy import Column, ForeignKey, Integer, String, DateTime, UUID, BOOLEAN
 from sqlalchemy.orm import Session
 
@@ -23,6 +25,9 @@ class User(Database.Base):
     moncname = Column(String(255), nullable=True)
     holy_orders = Column(BOOLEAN, nullable=False)
     holy_orders_type = Column(String(255), nullable=True)
+
+    country = Column(String(255), nullable=True)
+    city = Column(String(255), nullable=True)
     
     role = Column(Integer, nullable=False)
     user_image = Column(String, nullable=False)
@@ -62,3 +67,40 @@ class User(Database.Base):
     @classmethod
     def get_users(cls, db_session: Session, limit: int = None, offset: int = 0):
         return db_session.query(cls).limit(limit).offset(offset).all()
+    
+    @classmethod
+    def insert_new_user(cls, db_session: Session, data: dict):
+        user_uid = uuid4()
+        new_user = User(
+            uid = user_uid,
+            phone = data['phone'],
+            email = data['email'],
+            password = data['password'],
+
+            firstname = data['firstname'] if data.get('firstname') else None,
+            surname = data['surname'] if data.get('surname') else None,
+            patronymic = data['patronymic'] if data.get('patronymic') else None,
+
+            monc = data['monc'] if data.get('monc') else False,
+            moncname = data['moncname'] if data.get('moncname') else None,
+            holy_orders = data['holy_orders'] if data.get('holy_orders') else False,
+            holy_orders_type = data['holy_orders_type'] if data.get('holy_orders_type') else None,
+
+            country = data['country'] if data.get('country') else None,
+            city = data['city'] if data.get('city') else None,
+            
+            role = 999,
+            user_image = data['user_image'] if data.get('user_image') else "default",
+            status = "offline",
+            register_date = datetime.now(),
+            verified_date = None,
+            is_deleted = False
+        )
+
+        try:
+            db_session.add(new_user)
+            db_session.commit()
+            return user_uid
+        except Exception as e:
+            print(e)
+            return None

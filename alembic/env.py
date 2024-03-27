@@ -23,6 +23,8 @@ config.set_main_option('sqlalchemy.url', cfg.database_link())
 from components.users.model import User
 target_metadata = User.__table__.metadata
 
+from components.devices.model import Device
+
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
 # my_important_option = config.get_main_option("my_important_option")

@@ -1,6 +1,6 @@
 from uuid import uuid4
 from datetime import datetime
-from sqlalchemy import Column, ForeignKey, Integer, String, DateTime, UUID, BOOLEAN
+from sqlalchemy import Column, Integer, String, DateTime, UUID, BOOLEAN
 from sqlalchemy.orm import Session
 
 from settings import config

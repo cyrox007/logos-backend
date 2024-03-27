@@ -1,6 +1,7 @@
 from fastapi import Request, Response
 
 from utils.csrf import csrf_generate, csrf_validate
+from utils.jwt import generate_access_token, generate_refresh_token
 from components.auth.decorators import get_session
 from components.users.model import User
 
@@ -54,6 +55,32 @@ async def post_login(request: Request, response: Response, db_session = None):
             "data": None
         }
     
+    payload = {
+        "uid": user.uid,
+        "email": user.email,
+        "phone": user.phone,
+        "firstname": user.firstname,
+        "surname": user.surname,
+        "patronymic": user.patronymic,
+        "monc": user.monc,
+        "moncname": user.moncname,
+        "holy_orders": user.holy_orders,
+        "holy_orders_type": user.holy_orders_type,
+        
+        "country": user.country,
+        "city": user.city,
+        
+        "role": user.role,
+        "user_image": user.user_image,
+        "status": user.status,
+        "register_date": user.register_date,
+        "verified_date": user.verified_date,
+        "is_deleted": user.is_deleted
+    }
+
+    access_token = generate_access_token(payload)
+    refresh_token = generate_refresh_token(payload)
+
     return {
         "status": "ok",
         "error_type": None,

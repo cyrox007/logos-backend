@@ -6,8 +6,8 @@ from settings import config
 
 def create_app() -> FastAPI:
     from handlers.main import routers as main_router
-    """from views.auth import router as auth_router
-    from views.profile import router as profile_router
+    from handlers.authorisation import routers as auth_router
+    """from views.profile import router as profile_router
     from views.game_event import router as event_router """
     
     app = FastAPI()
@@ -28,8 +28,8 @@ def create_app() -> FastAPI:
     ) """
 
     main_router.install(app)
-    """ auth_router.install(app)
-    profile_router.install(app)
+    auth_router.install(app)
+    """ profile_router.install(app)
     event_router.install(app) """
     return app
 

@@ -5,6 +5,7 @@ from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
 ORIGIN = "http://127.0.0.1:8080"
+STAND_BASE = "http://127.0.0.1:8090"
 API = "/api/public/v1/sites/logos"
 CONTRACT = "jsint-public-v1"
 MEDIA = "/media/00000000-0000-4000-8000-000000000003/sample.svg"
@@ -63,7 +64,7 @@ def _payload(path, env):
         slug = path.removeprefix(API + "/publications/")
         item = next((entry for entry in PUBLISHED if entry["slug"] == slug), None)
         if item:
-            content = f'<p>Синтетический текст.</p><img src="{MEDIA}" alt="Пример">'
+            content = f'<p>Синтетический текст.</p><img src="{STAND_BASE}{MEDIA}" alt="Пример">'
             return {"site": SITE_SHORT, "item": {**item, "content": content}}
     if path == API + "/pages/about":
         return {"site": SITE_SHORT, "page": {"slug": "about", "title": "О стенде",

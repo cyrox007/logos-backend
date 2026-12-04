@@ -5,7 +5,7 @@ from threading import Thread
 import unittest
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
-from logos_contract_fixture import API, CONTRACT, MEDIA, ORIGIN, application
+from logos_contract_fixture import API, CONTRACT, MEDIA, ORIGIN, STAND_BASE, application
 
 
 class QuietHandler(WSGIRequestHandler):
@@ -59,7 +59,7 @@ class PublicFixture(unittest.TestCase):
         self.assertEqual(value["pagination"], {"limit": 1, "offset": 0, "total": 1})
         self.assertEqual(value["items"][0]["slug"], "sample-lecture")
         item = json.loads(self.request(API + "/publications/sample-article")[2])["item"]
-        self.assertIn(MEDIA, item["content"])
+        self.assertIn(f'src="{STAND_BASE}{MEDIA}"', item["content"])
         self.assertEqual(self.request(MEDIA)[1]["content-type"], "image/svg+xml")
 
     def test_unknown_content_invalid_query_and_no_write(self):

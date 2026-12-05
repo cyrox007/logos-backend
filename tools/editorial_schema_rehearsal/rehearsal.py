@@ -12,6 +12,8 @@ from alembic import command
 from alembic.config import Config
 import sqlalchemy as sa
 
+from import_rehearsal import exercise_import
+
 
 def run(pg_bin: Path) -> None:
     # No DSN, ambient database credentials or existing data directory are used.
@@ -45,6 +47,7 @@ def run(pg_bin: Path) -> None:
             ))
             try:
                 exercise(engine)
+                exercise_import(engine)
             finally:
                 engine.dispose()
         finally:

@@ -14,6 +14,7 @@ import sqlalchemy as sa
 
 from import_rehearsal import exercise_import
 from http_rehearsal import exercise_http
+from media_rehearsal import exercise_media
 
 
 def run(pg_bin: Path) -> None:
@@ -50,6 +51,7 @@ def run(pg_bin: Path) -> None:
                 exercise(engine)
                 exercise_import(engine)
                 exercise_http(engine)
+                exercise_media(engine, work)
             finally:
                 engine.dispose()
         finally:

@@ -13,6 +13,7 @@ from alembic.config import Config
 import sqlalchemy as sa
 
 from import_rehearsal import exercise_import
+from http_rehearsal import exercise_http
 
 
 def run(pg_bin: Path) -> None:
@@ -48,6 +49,7 @@ def run(pg_bin: Path) -> None:
             try:
                 exercise(engine)
                 exercise_import(engine)
+                exercise_http(engine)
             finally:
                 engine.dispose()
         finally:

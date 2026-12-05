@@ -72,7 +72,7 @@ def _payload(path, env):
     return None
 
 
-def application(env, start_response):
+def application(env, start_response, *, payload_lookup=_payload, serve_media=True):
     path = env["PATH_INFO"]
     method = env.get("REQUEST_METHOD", "GET")
     status = "200 OK"
@@ -80,12 +80,12 @@ def application(env, start_response):
     if method not in {"GET", "HEAD"}:
         status, body = "405 Method Not Allowed", b""
         headers.append(("Allow", "GET, HEAD"))
-    elif path == MEDIA:
+    elif serve_media and path == MEDIA:
         body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
         headers.append(("Content-Type", "image/svg+xml"))
     else:
         try:
-            payload = _payload(path, env)
+            payload = payload_lookup(path, env)
         except ValueError:
             status, body = "400 Bad Request", b""
         else:

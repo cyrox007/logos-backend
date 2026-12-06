@@ -1,5 +1,7 @@
 from functools import lru_cache
 from hashlib import sha256
+from html import escape
+from html.parser import HTMLParser
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import Request, Response
@@ -28,7 +30,8 @@ CATEGORY_LIMIT = 1000
 SITE = {"key": "logos", "name": "Логос"}
 PUBLICATION = table("publications", *(column(key) for key in
     ("id", "slug", "title", "source_type", "category_id", "published_at",
-     "created_at", "updated_at", "is_published")))
+     "created_at", "updated_at", "is_published", "content")))
+PUBLICATION_CARD_COLUMNS = tuple(col for col in PUBLICATION.c if col.key != "content")
 CATEGORY = table("categories", *(column(key) for key in
                                 ("id", "slug", "parent_id", "title", "description")))
 
@@ -41,15 +44,18 @@ def _public_content_engine():
                                        "options": "-c statement_timeout=3000"})
 
 
+def _category_payload(row):
+    return {"id": str(row["id"]), "site_id": LOGOS_SITE_ID,
+            "parent_id": str(row["parent_id"]) if row["parent_id"] else None,
+            "slug": row["slug"], "title": row["title"], "description": row["description"]}
+
+
 def _load_categories(db):
     rows = db.execute(select(CATEGORY).order_by(CATEGORY.c.slug)
                       .limit(CATEGORY_LIMIT + 1)).mappings().all()
     if len(rows) > CATEGORY_LIMIT:
         return None
-    return [{"id": str(row["id"]), "site_id": LOGOS_SITE_ID,
-             "parent_id": str(row["parent_id"]) if row["parent_id"] else None,
-             "slug": row["slug"], "title": row["title"], "description": row["description"]}
-            for row in rows]
+    return [_category_payload(row) for row in rows]
 
 
 def _public_json(request: Request, payload: dict, status: int = 200) -> Response:
@@ -90,17 +96,19 @@ def _published_filter():
     return PUBLICATION.c.is_published.is_(True), PUBLICATION.c.published_at <= func.now()
 
 
+def _publication_card(row, category):
+    return {"id": str(row["id"]), "slug": row["slug"], "title": row["title"],
+            "source_type": row["source_type"], "excerpt": None, "category": category,
+            **{field: row[field].isoformat() for field in
+               ("published_at", "created_at", "updated_at")}}
+
+
 def _publication_cards(db, categories, conditions, limit, offset=0):
     cats = {item["id"]: item for item in categories}
-    rows = db.execute(select(PUBLICATION).where(*conditions)
+    rows = db.execute(select(*PUBLICATION_CARD_COLUMNS).where(*conditions)
                       .order_by(PUBLICATION.c.published_at.desc(), PUBLICATION.c.id.asc())
                       .limit(limit).offset(offset)).mappings()
-    return [{"id": str(row["id"]), "slug": row["slug"], "title": row["title"],
-             "source_type": row["source_type"], "excerpt": None,
-             "category": cats.get(str(row["category_id"])),
-             **{field: row[field].isoformat() for field in
-                ("published_at", "created_at", "updated_at")}}
-            for row in rows]
+    return [_publication_card(row, cats.get(str(row["category_id"]))) for row in rows]
 
 
 def _publication_parameter(params, name, default, limit):
@@ -164,3 +172,57 @@ def get_public_publications(request: Request) -> Response:
     return _public_json(request, {
         "site": SITE, "items": items, "pagination": {"limit": limit, "offset": offset, "total": total},
     })
+
+
+class _PublicReadingHtml(HTMLParser):
+    """Rebuild only passive typography; attributes, links and media are not published yet."""
+
+    tags = frozenset({"p", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
+                      "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li"})
+    hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.suppressed = []
+
+    def handle_starttag(self, tag, _attrs):
+        if tag in self.hidden:
+            self.suppressed.append(tag)
+        elif not self.suppressed and (tag in self.tags or tag == "br"):
+            self.parts.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        if self.suppressed:
+            if tag == self.suppressed[-1]:
+                self.suppressed.pop()
+        elif tag in self.tags:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.parts.append(escape(data))
+
+
+def get_public_publication(request: Request, slug: str) -> Response:
+    if not slug or len(slug) > 255:
+        return _public_json(request, {"detail": "Publication not found"}, 404)
+    try:
+        with _public_db() as db:
+            row = db.execute(select(PUBLICATION)
+                             .where(*_published_filter(), PUBLICATION.c.slug == slug)
+                             ).mappings().one_or_none()
+            if row is None:
+                return _public_json(request, {"detail": "Publication not found"}, 404)
+            category = None
+            if row["category_id"] is not None:
+                category = db.execute(select(CATEGORY).where(CATEGORY.c.id == row["category_id"])
+                                      ).mappings().one_or_none()
+            item = _publication_card(row, _category_payload(category) if category else None)
+    except SQLAlchemyError:
+        return _public_json(request, {"detail": "Publication unavailable"}, 503)
+    parser = _PublicReadingHtml()
+    parser.feed(row["content"])
+    parser.close()
+    item["content"] = "".join(parser.parts)
+    return _public_json(request, {"site": SITE, "item": item})

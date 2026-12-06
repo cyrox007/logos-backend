@@ -249,3 +249,97 @@ class DraftContract(TestCase):
                 login_with_editor_access_key(session, second)
             with self.assertRaises(EditorAccessDenied):
                 resolve_editor(session, new_session)
+
+
+@skipUnless(_DSN and os.getenv("LOGOS_EDITOR_TEST_HTTPS"), "Требуется запущенный HTTPS-стенд")
+class EditorHTTPContract(TestCase):
+    def test_key_to_cookie_and_logout(self):
+        import json
+        import ssl
+        from http.cookies import SimpleCookie
+        from pathlib import Path
+        from urllib.error import HTTPError
+        from urllib.parse import urlsplit
+        from urllib.request import Request, urlopen
+
+        origin = os.environ["LOGOS_EDITOR_TEST_HTTPS"]
+        host = urlsplit(origin).hostname
+        target = make_url(_DSN)
+        if host != "127.0.0.1" or target.host != host or not (target.database or "").endswith("_test"):
+            self.fail("Только локальный HTTPS-стенд и БД с суффиксом _test")
+        context = ssl.create_default_context(cafile=os.environ["LOGOS_EDITOR_TEST_CERT"])
+        engine = create_engine(target)
+        self.addCleanup(engine.dispose)
+        uid = uuid4()
+        with Session(engine) as db, db.begin():
+            db.execute(text("""
+                INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
+                                  role,user_image,status,register_date,is_deleted)
+                VALUES(:id,:unique,:email,'fixture-only','Тест','Редактор','Тест',false,false,
+                       999,'fixture','offline',now(),false)
+            """), {"id": uid, "unique": str(uid), "email": f"{uid}@example.test"})
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:id)"), {"id": uid})
+            key = rotate_editor_access_key(db, uid)
+        def remove_user():
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
+        self.addCleanup(remove_user)
+
+        def call(method, expected, payload=None, *, source=origin, cookie=None, path="/api/editor/session"):
+            headers = {}
+            if source:
+                headers["Origin"] = source
+            if cookie:
+                headers["Cookie"] = cookie
+            data = None
+            if payload is not None:
+                data = json.dumps(payload).encode()
+                headers["Content-Type"] = "application/json"
+            req = Request(origin + path, method=method, data=data, headers=headers)
+            try:
+                result = urlopen(req, timeout=5, context=context)
+            except HTTPError as exc:
+                result = exc
+            with result:
+                self.assertEqual(result.status, expected)
+                body = result.read()
+                self.assertNotIn(key.encode(), body)
+                if path == "/api/editor/session":
+                    self.assertEqual(result.headers["Cache-Control"], "no-store")
+                return result.headers, body
+
+        no_origin, _ = call("POST", 403, {"access_key": key}, source=None)
+        self.assertIsNone(no_origin["Set-Cookie"])
+        invalid, _ = call("POST", 401, {"access_key": "test-key-not-issued"})
+        self.assertIsNone(invalid["Set-Cookie"])
+        call("POST", 413, {"access_key": "x" * 300})
+        cookie_header, body = call("POST", 204, {"access_key": key})
+        self.assertEqual(body, b"")
+        self.assertNotIn("Domain=", cookie_header["Set-Cookie"])
+        cookie = SimpleCookie(cookie_header["Set-Cookie"])
+        editor = cookie["__Secure-logos-editor"]
+        self.assertTrue(editor["secure"] and editor["httponly"])
+        self.assertEqual(editor["samesite"].lower(), "strict")
+        self.assertEqual(editor["path"], "/api/editor")
+        self.assertEqual(editor["max-age"], "28800")
+        given_cookie = f"{editor.key}={editor.value}"
+        with Session(engine) as db:
+            self.assertEqual(resolve_editor(db, editor.value), uid)
+            db_count = db.execute(text("SELECT count(*) FROM editor_sessions WHERE user_uid=:id"),
+                                  {"id": uid}).scalar_one()
+            self.assertEqual(db_count, 1)
+        call("GET", 200, path="/api/public/v1/sites/logos/publications/stable-fixture")
+        call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
+        revoked, _ = call("DELETE", 204, cookie=given_cookie)
+        self.assertIn("Max-Age=0", revoked["Set-Cookie"])
+        with Session(engine) as db, self.assertRaises(EditorAccessDenied):
+            resolve_editor(db, editor.value)
+        call("DELETE", 204, cookie=given_cookie)
+        for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
+            call("POST", 401, {"access_key": "test-key-not-issued"})
+        limited, _ = call("POST", 429, {"access_key": key})
+        self.assertGreater(int(limited["Retry-After"]), 0)
+        self.assertIsNone(limited["Set-Cookie"])
+        log = Path(os.environ["LOGOS_EDITOR_TEST_LOG"]).read_text()
+        self.assertNotIn(key, log)
+        self.assertNotIn(editor.value, log)

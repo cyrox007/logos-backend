@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import Uuid, column, exists, func, insert, literal, select, table, update
 from sqlalchemy.orm import Session
 
-_SESSION_LIFETIME = timedelta(hours=8)
+EDITOR_SESSION_LIFETIME = timedelta(hours=8)
 _TOKEN = re.compile(r"logos_ed_[0-9a-f]{64}")
 _ACCESS_KEY = re.compile(r"logos_key_[0-9a-f]{64}")
 _GRANTS = table("editor_grants", column("user_uid", Uuid), column("access_key_digest"))
@@ -41,7 +41,7 @@ def issue_after_verified_login(session: Session, verified_user_uid: UUID) -> str
         raise EditorAccessDenied("Нет действующей редакционной сессии")
     token = "logos_ed_" + secrets.token_hex(32)
     digest = _digest(token)
-    expiry = func.now() + _SESSION_LIFETIME
+    expiry = func.now() + EDITOR_SESSION_LIFETIME
     # Вставка от текущего явного допуска. Каскадный FK не позволяет сохранить
     # сессию для удалённого допуска, в том числе при параллельном отзыве.
     row = session.execute(insert(_SESSIONS).from_select(

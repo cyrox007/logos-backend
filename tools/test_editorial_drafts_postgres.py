@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from components.editorial_drafts import DraftConflict, DraftNotFound, publish_draft, read_draft, save_draft
 from components.auth.editor_sessions import (
-    EditorAccessDenied, issue_after_verified_login, resolve_editor, revoke_editor_session,
+    EditorAccessDenied, issue_after_verified_login, login_with_editor_access_key,
+    resolve_editor, revoke_editor_session, rotate_editor_access_key,
 )
 
 _DSN = os.getenv("LOGOS_EDITOR_TEST_DSN")
@@ -207,3 +208,44 @@ class DraftContract(TestCase):
             self.assertEqual(session.execute(text("""
                 SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
             """), {"id": self.draft_id}).scalar_one(), 2)
+
+    def test_editor_access_key_is_distinct_and_rotation_revokes_sessions(self):
+        with Session(self.engine) as session, session.begin():
+            with self.assertRaises(EditorAccessDenied):
+                rotate_editor_access_key(session, self.user)
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            self.assertIsNone(session.execute(text("""
+                SELECT access_key_digest FROM editor_grants WHERE user_uid=:uid
+            """), {"uid": self.user}).scalar_one())
+            first = rotate_editor_access_key(session, self.user)
+            old_session = login_with_editor_access_key(session, first)
+            self.assertEqual(resolve_editor(session, old_session), self.user)
+            stored = session.execute(text("""
+                SELECT access_key_digest FROM editor_grants WHERE user_uid=:uid
+            """), {"uid": self.user}).scalar_one()
+            self.assertEqual(stored, sha256(first.encode()).hexdigest())
+            for wrong in ("", "logos_key_" + "0" * 64, old_session):
+                with self.assertRaises(EditorAccessDenied):
+                    login_with_editor_access_key(session, wrong)
+
+        with Session(self.engine) as session:
+            not_committed = rotate_editor_access_key(session, self.user)
+            session.rollback()
+
+        with Session(self.engine) as session, session.begin():
+            self.assertEqual(resolve_editor(session, old_session), self.user)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, not_committed)
+            second = rotate_editor_access_key(session, self.user)
+            self.assertNotEqual(first, second)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, first)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, old_session)
+            new_session = login_with_editor_access_key(session, second)
+            self.assertEqual(resolve_editor(session, new_session), self.user)
+            session.execute(text("UPDATE users SET is_deleted=true WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, second)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, new_session)

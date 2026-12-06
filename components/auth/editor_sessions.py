@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 _SESSION_LIFETIME = timedelta(hours=8)
 _TOKEN = re.compile(r"logos_ed_[0-9a-f]{64}")
-_GRANTS = table("editor_grants", column("user_uid", Uuid))
+_ACCESS_KEY = re.compile(r"logos_key_[0-9a-f]{64}")
+_GRANTS = table("editor_grants", column("user_uid", Uuid), column("access_key_digest"))
 _USERS = table("users", column("uid", Uuid), column("is_deleted"))
 _SESSIONS = table(
     "editor_sessions", column("token_digest"), column("user_uid", Uuid),
@@ -74,3 +75,37 @@ def revoke_editor_session(session: Session, token: str) -> bool:
         _SESSIONS.c.token_digest == _digest(token), _SESSIONS.c.revoked_at.is_(None),
     ).values(revoked_at=func.now()).returning(_SESSIONS.c.user_uid)).scalar_one_or_none()
     return row is not None
+
+
+def rotate_editor_access_key(session: Session, user_uid: UUID) -> str:
+    """Закрытая операторская операция. Не создаёт редакторский допуск."""
+    if not isinstance(user_uid, UUID):
+        raise EditorAccessDenied("Нет действующего допуска редактора")
+    key = "logos_key_" + secrets.token_hex(32)
+    digest = hashlib.sha256(key.encode("ascii")).hexdigest()
+    editor = session.execute(update(_GRANTS).where(
+        _GRANTS.c.user_uid == user_uid,
+        exists(select(1).where(_USERS.c.uid == user_uid, _USERS.c.is_deleted.is_(False))),
+    ).values(access_key_digest=digest).returning(_GRANTS.c.user_uid)).scalar_one_or_none()
+    if editor is None:
+        raise EditorAccessDenied("Нет действующего допуска редактора")
+
+    session.execute(update(_SESSIONS).where(
+        _SESSIONS.c.user_uid == editor, _SESSIONS.c.revoked_at.is_(None),
+    ).values(revoked_at=func.statement_timestamp()))
+    return key
+
+
+def login_with_editor_access_key(session: Session, access_key: str) -> str:
+    """Проверить персональный ключ и выдать сессию в одной транзакции."""
+    denied = EditorAccessDenied("Недействительный ключ редактора")
+    if not isinstance(access_key, str) or len(access_key) != 74 or _ACCESS_KEY.fullmatch(access_key) is None:
+        raise denied
+    digest = hashlib.sha256(access_key.encode("ascii")).hexdigest()
+    # Операторская ротация и вход сериализуются на строке допуска.
+    editor = session.execute(select(_GRANTS.c.user_uid).select_from(_eligible_grants()).where(
+        _GRANTS.c.access_key_digest == digest, _USERS.c.is_deleted.is_(False),
+    ).with_for_update(of=_GRANTS)).scalar_one_or_none()
+    if editor is None:
+        raise denied
+    return issue_after_verified_login(session, editor)

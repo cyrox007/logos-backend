@@ -73,7 +73,7 @@ class QuietHandler(WSGIRequestHandler):
         pass
 
 
-def exercise_http(engine: sa.Engine) -> None:
+def exercise_http(engine: sa.Engine, *, empty: bool = False) -> None:
     view = partial(fixture.application, payload_lookup=partial(payload, engine), serve_media=False)
     with make_server("127.0.0.1", 0, view, handler_class=QuietHandler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
@@ -100,6 +100,20 @@ def exercise_http(engine: sa.Engine) -> None:
                     conn.close()
 
             bootstrap, etag = get("/bootstrap")
+            if empty:
+                assert bootstrap["categories"] == [] and bootstrap["latest_publications"] == []
+                assert get("/categories")[0]["items"] == []
+                listing = get("/publications?limit=1")[0]
+                assert listing["items"] == [] and listing["pagination"] == {"limit": 1, "offset": 0, "total": 0}
+                get("/bootstrap", 304, etag=etag)
+                get("/bootstrap", method="HEAD")
+                get("/bootstrap", 405, method="POST")
+                for path in ("/publications/logos-alias", "/pages/about"):
+                    get(path, 404)
+                get(fixture.MEDIA, 404, api=False)
+                print("PASS HTTP: empty Logos database, no fallback records or media, unchanged API contract")
+                return
+
             assert [x["slug"] for x in bootstrap["latest_publications"]] == ["logos-alias"]
             get("/bootstrap", 304, etag=etag)
             assert {x["slug"] for x in get("/categories")[0]["items"]} == {"lecture", "rubrics"}

@@ -49,6 +49,7 @@ def run(pg_bin: Path) -> None:
             ))
             try:
                 exercise(engine)
+                exercise_http(engine, empty=True)
                 exercise_import(engine)
                 exercise_http(engine)
                 exercise_media(engine, work)

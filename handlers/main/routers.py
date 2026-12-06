@@ -16,4 +16,9 @@ def install(app: FastAPI):
         methods=['GET', 'HEAD'],
         endpoint=handlers.get_public_categories,
     )
+    router.add_api_route(
+        '/api/public/v1/sites/logos/bootstrap',
+        methods=['GET', 'HEAD'],
+        endpoint=handlers.get_public_bootstrap,
+    )
     app.include_router(router)

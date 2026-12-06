@@ -1,7 +1,6 @@
 """HTTP-граница редакторской сессии, отдельно от прежней авторизации."""
 
 import json
-from dataclasses import asdict
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
@@ -21,7 +20,7 @@ from components.auth.editor_sessions import (
     resolve_editor,
     revoke_editor_session,
 )
-from components.editorial_drafts import DraftConflict, DraftNotFound, read_draft, save_draft
+from components.editorial_drafts import DraftConflict, DraftNotFound, publish_draft, read_draft, save_draft
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -96,19 +95,29 @@ async def _read_json(request, limit):
         return None, _error(400, "Не удалось прочитать запрос")
 
 
+def _publication_id(value):
+    try:
+        return UUID(value)
+    except ValueError:
+        raise DraftNotFound("Черновик не найден") from None
+
+
 def _draft(token, publication_id, payload=None):
     with Database.connect_database(editor=True) as db, db.begin():
         editor_uid = resolve_editor(db, token)
-        try:
-            uid = UUID(publication_id)
-        except ValueError:
-            raise DraftNotFound("Черновик не найден") from None
+        uid = _publication_id(publication_id)
         if payload is None:
             return read_draft(db, uid)
         result = save_draft(db, uid, editor_uid=editor_uid, **payload)
         # Операция могла ждать освобождения строки; при отзыве откатываем запись.
         resolve_editor(db, token)
         return result
+
+
+def _publish(token, publication_id, payload):
+    with Database.connect_database(editor=True) as db, db.begin():
+        return publish_draft(db, _publication_id(publication_id),
+                             expected_version=payload["expected_version"], editor_token=token)
 
 
 def build_router(origin):
@@ -168,9 +177,10 @@ def build_router(origin):
         response.delete_cookie(_COOKIE, path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
         return response
 
-    async def draft_response(request, publication_id, payload=None):
+    async def draft_response(request, publication_id, payload=None, *, publish=False):
         try:
-            result = await run_in_threadpool(_draft, request.cookies.get(_COOKIE), publication_id, payload)
+            operation = _publish if publish else _draft
+            result = await run_in_threadpool(operation, request.cookies.get(_COOKIE), publication_id, payload)
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except DraftNotFound:
@@ -179,11 +189,14 @@ def build_router(origin):
             return JSONResponse({"detail": str(exc), "current_version": exc.current_version},
                                 status_code=409, headers=_PRIVATE_HEADERS)
         except ValueError:
-            return _error(422, "Проверьте версию, название и размер текста")
+            return _error(422, "Проверьте версию, название и текст" if publish
+                          else "Проверьте версию, название и размер текста")
         except SQLAlchemyError:
             return _error(503, "Черновики временно недоступны")
-        return JSONResponse({**asdict(result), "publication_id": str(result.publication_id)},
-                            headers=_PRIVATE_HEADERS)
+        value = {"publication_id": str(result.publication_id), "version": result.version}
+        if not publish:
+            value.update(title=result.title, content=result.content)
+        return JSONResponse(value, headers=_PRIVATE_HEADERS)
 
     @router.get("/drafts/{publication_id}")
     async def get_draft(request: Request, publication_id: str):
@@ -203,5 +216,18 @@ def build_router(origin):
         if not isinstance(payload, dict) or set(payload) != {"expected_version", "title", "content"}:
             return _error(422, "Нужны версия, название и текст черновика")
         return await draft_response(request, publication_id, payload)
+
+    @router.post("/drafts/{publication_id}/publish")
+    async def publish(request: Request, publication_id: str):
+        if not allowed(request):
+            return _error(403, "Публикация доступна только на сайте Логоса")
+        if not request.cookies.get(_COOKIE):
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, _MAX_BODY)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict) or set(payload) != {"expected_version"}:
+            return _error(422, "Укажите только проверенную версию черновика")
+        return await draft_response(request, publication_id, payload, publish=True)
 
     return router

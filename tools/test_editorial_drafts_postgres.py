@@ -253,7 +253,7 @@ class DraftContract(TestCase):
 
 @skipUnless(_DSN and os.getenv("LOGOS_EDITOR_TEST_HTTPS"), "Требуется запущенный HTTPS-стенд")
 class EditorHTTPContract(TestCase):
-    def test_key_cookie_versioned_draft_and_logout(self):
+    def test_key_cookie_versioned_draft_publication_and_logout(self):
         import json
         import ssl
         from http.cookies import SimpleCookie
@@ -364,13 +364,40 @@ class EditorHTTPContract(TestCase):
             """), {"id": publication_id}).one()
             self.assertEqual(tuple(snapshot), (1, uid))
         call("GET", 404, path=f"/api/editor/drafts/{uuid4()}", cookie=given_cookie)
-        call("GET", 404, path=f"/api/public/v1/sites/logos/publications/draft-{publication_id}")
+        public = f"/api/public/v1/sites/logos/publications/draft-{publication_id}"
+        publish = f"{draft}/publish"
+        reviewed = {"expected_version": 1}
+        call("POST", 401, reviewed, path=publish)
+        call("POST", 403, reviewed, path=publish, cookie=given_cookie, source=None)
+        call("POST", 422, {"expected_version": True}, path=publish, cookie=given_cookie)
+        _, stale = call("POST", 409, {"expected_version": 0}, path=publish, cookie=given_cookie)
+        self.assertEqual(json.loads(stale)["current_version"], 1)
+        call("GET", 404, path=public)
+        _, published = call("POST", 200, reviewed, path=publish, cookie=given_cookie)
+        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 1})
+        _, public_data = call("GET", 200, path=public)
+        public_item = json.loads(public_data)["item"]
+        self.assertEqual((public_item["title"], public_item["content"]), (update["title"], update["content"]))
+        call("GET", 404, path=draft, cookie=given_cookie)
+        with Session(engine) as db:
+            timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
+                                   {"id": publication_id}).scalar_one()
+        self.assertIsNotNone(timestamp)
+        call("POST", 404, reviewed, path=publish, cookie=given_cookie)
+        with Session(engine) as db:
+            same_time = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
+                                   {"id": publication_id}).scalar_one()
+            self.assertEqual(same_time, timestamp)
+            self.assertEqual(db.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).scalar_one(), 1)
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):
             resolve_editor(db, editor.value)
         call("GET", 401, path=draft, cookie=given_cookie)
+        call("POST", 401, reviewed, path=publish, cookie=given_cookie)
         call("DELETE", 204, cookie=given_cookie)
         for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
             call("POST", 401, {"access_key": "test-key-not-issued"})

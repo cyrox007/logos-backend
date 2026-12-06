@@ -253,7 +253,7 @@ class DraftContract(TestCase):
 
 @skipUnless(_DSN and os.getenv("LOGOS_EDITOR_TEST_HTTPS"), "Требуется запущенный HTTPS-стенд")
 class EditorHTTPContract(TestCase):
-    def test_key_to_cookie_and_logout(self):
+    def test_key_cookie_versioned_draft_and_logout(self):
         import json
         import ssl
         from http.cookies import SimpleCookie
@@ -271,6 +271,7 @@ class EditorHTTPContract(TestCase):
         engine = create_engine(target)
         self.addCleanup(engine.dispose)
         uid = uuid4()
+        publication_id = uuid4()
         with Session(engine) as db, db.begin():
             db.execute(text("""
                 INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
@@ -279,18 +280,26 @@ class EditorHTTPContract(TestCase):
                        999,'fixture','offline',now(),false)
             """), {"id": uid, "unique": str(uid), "email": f"{uid}@example.test"})
             db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:id)"), {"id": uid})
+            db.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published)
+                VALUES(:id,:slug,'Черновик','Начальный текст','article',false)
+            """), {"id": publication_id, "slug": f"draft-{publication_id}"})
             key = rotate_editor_access_key(db, uid)
         def remove_user():
             with engine.begin() as conn:
+                conn.execute(text("DELETE FROM publications WHERE id=:id"), {"id": publication_id})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
         self.addCleanup(remove_user)
 
-        def call(method, expected, payload=None, *, source=origin, cookie=None, path="/api/editor/session"):
+        def call(method, expected, payload=None, *, source=origin, cookie=None,
+                 path="/api/editor/session", fetch_site=None):
             headers = {}
             if source:
                 headers["Origin"] = source
             if cookie:
                 headers["Cookie"] = cookie
+            if fetch_site:
+                headers["Sec-Fetch-Site"] = fetch_site
             data = None
             if payload is not None:
                 data = json.dumps(payload).encode()
@@ -304,7 +313,7 @@ class EditorHTTPContract(TestCase):
                 self.assertEqual(result.status, expected)
                 body = result.read()
                 self.assertNotIn(key.encode(), body)
-                if path == "/api/editor/session":
+                if path.startswith("/api/editor/"):
                     self.assertEqual(result.headers["Cache-Control"], "no-store")
                 return result.headers, body
 
@@ -329,11 +338,39 @@ class EditorHTTPContract(TestCase):
                                   {"id": uid}).scalar_one()
             self.assertEqual(db_count, 1)
         call("GET", 200, path="/api/public/v1/sites/logos/publications/stable-fixture")
+        draft = f"/api/editor/drafts/{publication_id}"
+        call("GET", 401, path=draft)
+        call("GET", 403, path=draft, cookie=given_cookie, source=None)
+        _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
+                                              "title": "Черновик", "content": "Начальный текст"})
+        update = {"expected_version": 0, "title": "Новая версия", "content": "Рабочий текст"}
+        call("PUT", 403, update, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
+        call("PUT", 422, {**update, "expected_version": True}, path=draft, cookie=given_cookie)
+        call("PUT", 413, {**update, "content": "a" * (1600 * 1024)}, path=draft, cookie=given_cookie)
+        _, saved = call("PUT", 200, update, path=draft, cookie=given_cookie)
+        self.assertEqual(json.loads(saved), {"publication_id": str(publication_id), "version": 1,
+                                            "title": update["title"], "content": update["content"]})
+        _, conflict = call("PUT", 409, {**update, "title": "Устаревшая вкладка"}, path=draft,
+                           cookie=given_cookie)
+        self.assertEqual(json.loads(conflict)["current_version"], 1)
+        _, readback = call("GET", 200, path=draft, cookie=given_cookie)
+        self.assertEqual(saved, readback)
+        _, noop = call("PUT", 200, {**update, "expected_version": 1}, path=draft, cookie=given_cookie)
+        self.assertEqual(saved, noop)
+        with Session(engine) as db:
+            snapshot = db.execute(text("""
+                SELECT version,editor_uid FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).one()
+            self.assertEqual(tuple(snapshot), (1, uid))
+        call("GET", 404, path=f"/api/editor/drafts/{uuid4()}", cookie=given_cookie)
+        call("GET", 404, path=f"/api/public/v1/sites/logos/publications/draft-{publication_id}")
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):
             resolve_editor(db, editor.value)
+        call("GET", 401, path=draft, cookie=given_cookie)
         call("DELETE", 204, cookie=given_cookie)
         for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
             call("POST", 401, {"access_key": "test-key-not-issued"})

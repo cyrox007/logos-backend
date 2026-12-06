@@ -1,9 +1,11 @@
 """HTTP-граница редакторской сессии, отдельно от прежней авторизации."""
 
 import json
+from dataclasses import asdict
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from anyio import fail_after
 from fastapi import APIRouter, Request, Response
@@ -16,13 +18,16 @@ from components.auth.editor_sessions import (
     EDITOR_SESSION_LIFETIME,
     EditorAccessDenied,
     login_with_editor_access_key,
+    resolve_editor,
     revoke_editor_session,
 )
+from components.editorial_drafts import DraftConflict, DraftNotFound, read_draft, save_draft
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
 _COOKIE_PATH = "/api/editor"
 _MAX_BODY = 256
+_MAX_DRAFT_BODY = 1600 * 1024
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -76,6 +81,36 @@ def _logout(token):
         revoke_editor_session(db, token)
 
 
+async def _read_json(request, limit):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return None, _error(415, "Ожидается JSON")
+    body = bytearray()
+    try:
+        with fail_after(3):
+            async for chunk in request.stream():
+                if len(chunk) + len(body) > limit:
+                    return None, _error(413, "Слишком большой запрос")
+                body.extend(chunk)
+        return json.loads(body), None
+    except (ValueError, RecursionError, ClientDisconnect, TimeoutError):
+        return None, _error(400, "Не удалось прочитать запрос")
+
+
+def _draft(token, publication_id, payload=None):
+    with Database.connect_database(editor=True) as db, db.begin():
+        editor_uid = resolve_editor(db, token)
+        try:
+            uid = UUID(publication_id)
+        except ValueError:
+            raise DraftNotFound("Черновик не найден") from None
+        if payload is None:
+            return read_draft(db, uid)
+        result = save_draft(db, uid, editor_uid=editor_uid, **payload)
+        # Операция могла ждать освобождения строки; при отзыве откатываем запись.
+        resolve_editor(db, token)
+        return result
+
+
 def build_router(origin):
     parts = _origin_parts(origin)
     if parts is None:
@@ -84,9 +119,13 @@ def build_router(origin):
     router = APIRouter(prefix=_COOKIE_PATH, include_in_schema=False)
     budget = _LoginBudget()
 
-    def allowed(request):
-        return request.url.scheme == "https" and request.url.netloc == parts.netloc and (
-            request.headers.getlist("origin") == [origin]
+    def allowed(request, *, same_origin_read=False):
+        if request.url.scheme != "https" or request.url.netloc != parts.netloc:
+            return False
+        supplied = request.headers.getlist("origin")
+        return supplied == [origin] or (
+            same_origin_read and not supplied
+            and request.headers.getlist("sec-fetch-site") == ["same-origin"]
         )
 
     @router.post("/session")
@@ -96,18 +135,9 @@ def build_router(origin):
         delay = budget.retry_after(request.client.host if request.client else "")
         if delay is not None:
             return _error(429, "Слишком много попыток. Попробуйте позже", **{"Retry-After": str(delay)})
-        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-            return _error(415, "Ожидается JSON")
-        body = bytearray()
-        try:
-            with fail_after(3):
-                async for chunk in request.stream():
-                    if len(chunk) + len(body) > _MAX_BODY:
-                        return _error(413, "Слишком большой запрос")
-                    body.extend(chunk)
-            payload = json.loads(body)
-        except (ValueError, RecursionError, ClientDisconnect, TimeoutError):
-            return _error(400, "Не удалось прочитать запрос")
+        payload, error = await _read_json(request, _MAX_BODY)
+        if error is not None:
+            return error
         if not isinstance(payload, dict) or set(payload) != {"access_key"}:
             return _error(400, "Укажите только ключ редактора")
         try:
@@ -137,5 +167,41 @@ def build_router(origin):
         response = Response(status_code=204, headers=_PRIVATE_HEADERS)
         response.delete_cookie(_COOKIE, path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
         return response
+
+    async def draft_response(request, publication_id, payload=None):
+        try:
+            result = await run_in_threadpool(_draft, request.cookies.get(_COOKIE), publication_id, payload)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftNotFound:
+            return _error(404, "Черновик не найден")
+        except DraftConflict as exc:
+            return JSONResponse({"detail": str(exc), "current_version": exc.current_version},
+                                status_code=409, headers=_PRIVATE_HEADERS)
+        except ValueError:
+            return _error(422, "Проверьте версию, название и размер текста")
+        except SQLAlchemyError:
+            return _error(503, "Черновики временно недоступны")
+        return JSONResponse({**asdict(result), "publication_id": str(result.publication_id)},
+                            headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}")
+    async def get_draft(request: Request, publication_id: str):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        return await draft_response(request, publication_id)
+
+    @router.put("/drafts/{publication_id}")
+    async def put_draft(request: Request, publication_id: str):
+        if not allowed(request):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        if not request.cookies.get(_COOKIE):
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, _MAX_DRAFT_BODY)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict) or set(payload) != {"expected_version", "title", "content"}:
+            return _error(422, "Нужны версия, название и текст черновика")
+        return await draft_response(request, publication_id, payload)
 
     return router

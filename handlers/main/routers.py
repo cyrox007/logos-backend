@@ -11,4 +11,9 @@ def install(app: FastAPI):
         status_code=status.HTTP_200_OK,
         endpoint=handlers.get_main_content
     )
+    router.add_api_route(
+        '/api/public/v1/sites/logos/categories',
+        methods=['GET', 'HEAD'],
+        endpoint=handlers.get_public_categories,
+    )
     app.include_router(router)

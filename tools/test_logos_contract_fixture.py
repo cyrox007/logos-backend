@@ -68,6 +68,32 @@ class PublicFixture(unittest.TestCase):
         self.assertEqual(self.request(API + "/publications?limit=invalid")[0], 400)
         self.assertEqual(self.request(API + "/publications", method="POST")[0], 405)
 
+    def test_api_errors_remain_readable_only_to_the_allowed_frontend(self):
+        for suffix, method, code in [
+            ("/publications/absent", "GET", 404),
+            ("/pages/absent", "HEAD", 404),
+            ("/publications?limit=invalid", "GET", 400),
+            ("/publications", "POST", 405),
+        ]:
+            with self.subTest(suffix=suffix, method=method):
+                path = API + suffix
+                status, headers, body = self.request(path, method=method, headers={"Origin": ORIGIN})
+                self.assertEqual((status, body), (code, b""))
+                self.assertEqual(headers["access-control-allow-origin"], ORIGIN)
+                self.assertEqual(headers["x-jsint-public-api"], CONTRACT)
+                self.assertEqual(headers["vary"], "Origin")
+                self.assertNotIn("etag", headers)
+                if code == 405:
+                    self.assertEqual(headers["allow"], "GET, HEAD")
+                for origin in (None, "https://other.example.test"):
+                    status, headers, body = self.request(path, method=method, headers={"Origin": origin} if origin else {})
+                    self.assertEqual((status, body), (code, b""))
+                    self.assertNotIn("access-control-allow-origin", headers)
+        for path in (API.replace("logos", "other") + "/bootstrap", MEDIA + "/missing"):
+            status, headers, body = self.request(path, headers={"Origin": ORIGIN})
+            self.assertEqual((status, body), (404, b""))
+            self.assertNotIn("access-control-allow-origin", headers)
+
     def test_denies_cors_for_other_origin_and_preserves_etag(self):
         path = API + "/categories"
         status, headers, _ = self.request(path, headers={"Origin": "https://other.example.test"})

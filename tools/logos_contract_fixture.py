@@ -77,6 +77,13 @@ def application(env, start_response, *, payload_lookup=_payload, serve_media=Tru
     method = env.get("REQUEST_METHOD", "GET")
     status = "200 OK"
     headers = [("X-Content-Type-Options", "nosniff")]
+    if path.startswith(API + "/"):
+        headers.extend([("X-JSInt-Public-API", CONTRACT), ("Vary", "Origin"),
+                        ("X-Robots-Tag", "noindex, nofollow")])
+        if env.get("HTTP_ORIGIN") == ORIGIN:
+            headers.extend([("Access-Control-Allow-Origin", ORIGIN),
+                            ("Access-Control-Allow-Methods", "GET, HEAD"),
+                            ("Access-Control-Expose-Headers", "ETag, X-JSInt-Public-API")])
     if method not in {"GET", "HEAD"}:
         status, body = "405 Method Not Allowed", b""
         headers.append(("Allow", "GET, HEAD"))
@@ -94,13 +101,7 @@ def application(env, start_response, *, payload_lookup=_payload, serve_media=Tru
             else:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 etag = '"' + sha256(body).hexdigest() + '"'
-                headers.extend([("Content-Type", "application/json"), ("ETag", etag),
-                                ("X-JSInt-Public-API", CONTRACT), ("Vary", "Origin"),
-                                ("X-Robots-Tag", "noindex, nofollow")])
-                if env.get("HTTP_ORIGIN") == ORIGIN:
-                    headers.extend([("Access-Control-Allow-Origin", ORIGIN),
-                                    ("Access-Control-Allow-Methods", "GET"),
-                                    ("Access-Control-Expose-Headers", "ETag, X-JSInt-Public-API")])
+                headers.extend([("Content-Type", "application/json"), ("ETag", etag)])
                 if env.get("HTTP_IF_NONE_MATCH") == etag:
                     status, body = "304 Not Modified", b""
     if not status.startswith("304"):

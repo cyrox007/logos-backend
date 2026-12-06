@@ -1,11 +1,13 @@
 """Run the draft migration against a new, disposable local PostgreSQL cluster."""
 
 import argparse
+import os
 from pathlib import Path
 import secrets
 import socket
 import subprocess
 import tempfile
+import sys
 from uuid import UUID
 
 from alembic import command
@@ -53,11 +55,72 @@ def run(pg_bin: Path) -> None:
                 exercise_import(engine)
                 exercise_http(engine)
                 exercise_media(engine, work)
+                exercise_main_chain(engine, port, password)
             finally:
                 engine.dispose()
         finally:
             subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"],
                            check=True, capture_output=True)
+
+
+def exercise_main_chain(engine: sa.Engine, port: int, password: str) -> None:
+    """Run the actual application CLI in a second database of this ephemeral cluster."""
+    name = "logos_release_test"
+    root = Path(__file__).resolve().parents[2]
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql("CREATE DATABASE logos_release_test")
+    target = sa.create_engine(engine.url.set(database=name))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SERVER_HTTP_PROTOCOL": "http://", "SERVER_ADDR": "127.0.0.1", "SERVER_PORT": "8090",
+        "FRONTEND_HTTP_PROTOCOL": "http://", "FRONTEND_ADDR": "127.0.0.1", "FRONTEND_PORT": "8080",
+        "DB_HOST": "127.0.0.1", "DB_PORT": str(port), "DB_NAME": name,
+        "DB_USER": "logos_rehearsal", "DB_PASSWORD": password,
+    }
+    legacy = "68ffbac98f22"
+    head = "logos_0001_editorial"
+    legacy_tables = {"users", "devices", "alembic_version"}
+    editorial_tables = {"categories", "publications", "pages", "page_blocks", "media_assets"}
+    def migrate(action: str, revision: str) -> None:
+        result = subprocess.run([sys.executable, "-m", "alembic", "-c", "alembic.ini", action, revision],
+                                cwd=root, env=env, capture_output=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"Application migration {action} {revision} failed (status {result.returncode})")
+    def check(version: str, tables: set[str]) -> None:
+        with target.connect() as conn:
+            assert conn.scalar(sa.text("select current_database()")) == name
+            assert conn.scalar(sa.text("select version_num from alembic_version")) == version
+            assert set(sa.inspect(conn).get_table_names()) == tables
+    try:
+        # A first launch starts clean and needs only the application's regular migration command.
+        migrate("upgrade", "head")
+        check(head, legacy_tables | editorial_tables)
+        exercise_http(target, empty=True)
+        migrate("downgrade", legacy)
+        check(legacy, legacy_tables)
+        # A pre-existing account/device in Logos must survive upgrade and rollback.
+        with target.begin() as conn:
+            conn.execute(sa.text("""
+                INSERT INTO users (id,uid,phone,email,password,firstname,surname,patronymic,
+                                    monc,holy_orders,role,user_image,status,register_date,is_deleted)
+                VALUES (1,'00000000-0000-4000-8000-000000000001','fixture','fixture@example.test','unused-test',
+                        'Ada','Example','',false,false,1,'','fixture',now(),false)
+            """))
+            conn.execute(sa.text("INSERT INTO devices VALUES (1,1,'unused-test','127.0.0.1','fixture')"))
+            before = conn.execute(sa.text("SELECT row_to_json(users), row_to_json(devices) FROM users JOIN devices ON user_id=users.id")).all()
+        for action, version, tables in [
+            ("upgrade", "head", legacy_tables | editorial_tables),
+            ("upgrade", "head", legacy_tables | editorial_tables),
+            ("downgrade", legacy, legacy_tables),
+            ("upgrade", "head", legacy_tables | editorial_tables),
+        ]:
+            migrate(action, version)
+            check(head if version == "head" else legacy, tables)
+            with target.connect() as conn:
+                assert conn.execute(sa.text("SELECT row_to_json(users), row_to_json(devices) FROM users JOIN devices ON user_id=users.id")).all() == before
+    finally:
+        target.dispose()
+    print("PASS application Alembic: clean head, empty API, existing accounts preserved, repeat and downgrade/re-upgrade")
 
 
 def exercise(engine: sa.Engine) -> None:

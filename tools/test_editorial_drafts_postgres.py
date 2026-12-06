@@ -1,6 +1,7 @@
 """Интеграционный тест на отдельной БД с применёнными миграциями."""
 import os
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Barrier
 from unittest import TestCase, skipUnless
 from uuid import uuid4
@@ -10,6 +11,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from components.editorial_drafts import DraftConflict, DraftNotFound, read_draft, save_draft
+from components.auth.editor_sessions import (
+    EditorAccessDenied, issue_after_verified_login, resolve_editor, revoke_editor_session,
+)
 
 _DSN = os.getenv("LOGOS_EDITOR_TEST_DSN")
 
@@ -102,3 +106,57 @@ class DraftContract(TestCase):
                 with self.assertRaises(ValueError):
                     self.save(session, version, title, content)
             self.assertEqual(read_draft(session, self.draft_id).version, 0)
+
+    def test_explicit_editor_grant_digest_and_immediate_revocation(self):
+        def set_grant(session, granted):
+            statement = (
+                "INSERT INTO editor_grants(user_uid) VALUES(:uid)" if granted
+                else "DELETE FROM editor_grants WHERE user_uid=:uid"
+            )
+            session.execute(text(statement), {"uid": self.user})
+
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("UPDATE users SET role=1 WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                issue_after_verified_login(session, self.user)
+            set_grant(session, True)
+            first = issue_after_verified_login(session, self.user)
+            second = issue_after_verified_login(session, self.user)
+            self.assertNotEqual(first, second)
+            self.assertEqual(resolve_editor(session, first), self.user)
+            self.assertEqual(resolve_editor(session, second), self.user)
+            stored = session.execute(text("""
+                SELECT token_digest, extract(epoch FROM expires_at - created_at)
+                FROM editor_sessions WHERE user_uid=:uid
+            """), {"uid": self.user}).all()
+            self.assertCountEqual(stored, [(sha256(k.encode()).hexdigest(), 28800) for k in (first, second)])
+            self.assertTrue(revoke_editor_session(session, first))
+            self.assertFalse(revoke_editor_session(session, first))
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, first)
+
+        with Session(self.engine) as session, session.begin():
+            self.assertEqual(resolve_editor(session, second), self.user)
+            set_grant(session, False)
+            set_grant(session, True)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, second)
+            self.assertEqual(resolve_editor(session, issue_after_verified_login(session, self.user)), self.user)
+
+    def test_expired_malformed_and_deleted_editor_sessions_are_rejected(self):
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            key = issue_after_verified_login(session, self.user)
+            active_key = issue_after_verified_login(session, self.user)
+            session.execute(text("""
+                UPDATE editor_sessions SET created_at=now()-interval '9 hours', expires_at=now()-interval '1 hour'
+                WHERE token_digest=:digest
+            """), {"digest": sha256(key.encode()).hexdigest()})
+            for token in ("", "legacy-token", "logos_ed_" + "0" * 64, key):
+                with self.assertRaises(EditorAccessDenied):
+                    resolve_editor(session, token)
+            session.execute(text("UPDATE users SET is_deleted=true WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, active_key)
+            with self.assertRaises(EditorAccessDenied):
+                issue_after_verified_login(session, self.user)

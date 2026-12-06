@@ -10,7 +10,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from components.editorial_drafts import DraftConflict, DraftNotFound, read_draft, save_draft
+from components.editorial_drafts import DraftConflict, DraftNotFound, publish_draft, read_draft, save_draft
 from components.auth.editor_sessions import (
     EditorAccessDenied, issue_after_verified_login, resolve_editor, revoke_editor_session,
 )
@@ -160,3 +160,50 @@ class DraftContract(TestCase):
                 resolve_editor(session, active_key)
             with self.assertRaises(EditorAccessDenied):
                 issue_after_verified_login(session, self.user)
+
+    def test_publish_reviewed_version_only_with_active_editor_and_keep_history(self):
+        def state(session):
+            return session.execute(text("""
+                SELECT title, content, is_published, draft_version
+                FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).one()
+
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            old_token = issue_after_verified_login(session, self.user)
+            token = issue_after_verified_login(session, self.user)
+            self.save(session, 0, content="")
+            with self.assertRaises(ValueError):
+                publish_draft(session, self.draft_id, expected_version=1, editor_token=token)
+            self.save(session, 1, title="Проверено", content="<p>Статья</p>")
+            self.assertTrue(revoke_editor_session(session, old_token))
+            with self.assertRaises(EditorAccessDenied):
+                publish_draft(session, self.draft_id, expected_version=2, editor_token=old_token)
+            with self.assertRaises(DraftConflict) as conflict:
+                publish_draft(session, self.draft_id, expected_version=1, editor_token=token)
+            self.assertEqual(conflict.exception.current_version, 2)
+            self.assertEqual(state(session), ("Исходный заголовок", "Исходный текст", False, 2))
+
+        with Session(self.engine) as session:
+            publish_draft(session, self.draft_id, expected_version=2, editor_token=token)
+            self.assertEqual(state(session), ("Проверено", "<p>Статья</p>", True, 2))
+            session.rollback()
+
+        with Session(self.engine) as session, session.begin():
+            self.assertFalse(state(session).is_published)
+            self.assertEqual(read_draft(session, self.draft_id).version, 2)
+            self.assertEqual(publish_draft(
+                session, self.draft_id, expected_version=2, editor_token=token,
+            ).version, 2)
+            published_at = session.execute(text("""
+                SELECT published_at FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).scalar_one()
+            self.assertIsNotNone(published_at)
+            with self.assertRaises(DraftNotFound):
+                publish_draft(session, self.draft_id, expected_version=2, editor_token=token)
+            self.assertEqual(session.execute(text("""
+                SELECT published_at FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).scalar_one(), published_at)
+            self.assertEqual(session.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": self.draft_id}).scalar_one(), 2)

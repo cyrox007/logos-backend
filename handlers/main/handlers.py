@@ -86,6 +86,30 @@ def get_public_categories(request: Request) -> Response:
     return _public_json(request, {"site": SITE, "items": items})
 
 
+def _published_filter():
+    return PUBLICATION.c.is_published.is_(True), PUBLICATION.c.published_at <= func.now()
+
+
+def _publication_cards(db, categories, conditions, limit, offset=0):
+    cats = {item["id"]: item for item in categories}
+    rows = db.execute(select(PUBLICATION).where(*conditions)
+                      .order_by(PUBLICATION.c.published_at.desc(), PUBLICATION.c.id.asc())
+                      .limit(limit).offset(offset)).mappings()
+    return [{"id": str(row["id"]), "slug": row["slug"], "title": row["title"],
+             "source_type": row["source_type"], "excerpt": None,
+             "category": cats.get(str(row["category_id"])),
+             **{field: row[field].isoformat() for field in
+                ("published_at", "created_at", "updated_at")}}
+            for row in rows]
+
+
+def _publication_parameter(params, name, default, limit):
+    values = params.getlist(name)
+    if len(values) > 1 or (values and len(values[0]) > limit):
+        raise ValueError
+    return values[0].strip() if values else default
+
+
 def get_public_bootstrap(request: Request) -> Response:
     limits = request.query_params.getlist("limit")
     try:
@@ -100,22 +124,43 @@ def get_public_bootstrap(request: Request) -> Response:
             categories = _load_categories(db)
             if categories is None:
                 return _public_json(request, {"detail": "Catalog unavailable"}, 503)
-            cats = {item["id"]: item for item in categories}
-            rows = db.execute(select(PUBLICATION).where(
-                PUBLICATION.c.is_published.is_(True),
-                PUBLICATION.c.published_at <= func.now(),
-            ).order_by(PUBLICATION.c.published_at.desc(), PUBLICATION.c.id.asc())
-                .limit(limit)).mappings()
-            cards = [{"id": str(row["id"]), "slug": row["slug"], "title": row["title"],
-                      "source_type": row["source_type"], "excerpt": None,
-                      "category": cats.get(str(row["category_id"])),
-                      **{field: row[field].isoformat() for field in
-                         ("published_at", "created_at", "updated_at")}}
-                     for row in rows]
+            cards = _publication_cards(db, categories, _published_filter(), limit)
     except SQLAlchemyError:
         return _public_json(request, {"detail": "Catalog unavailable"}, 503)
     return _public_json(request, {
         "contract": PUBLIC_CONTRACT,
         "site": {**SITE, "id": LOGOS_SITE_ID, "base_url": config.FROTEND_URL},
         "categories": categories, "latest_publications": cards,
+    })
+
+
+def get_public_publications(request: Request) -> Response:
+    params = request.query_params
+    try:
+        limit = min(100, max(1, int(_publication_parameter(params, "limit", "20", 12))))
+        offset = max(0, int(_publication_parameter(params, "offset", "0", 12)))
+        if offset > 10_000:
+            raise ValueError
+        category = _publication_parameter(params, "category", "", 255)
+        kind = _publication_parameter(params, "type", "", 50)
+    except ValueError:
+        return _public_json(request, {"detail": "Invalid catalog parameters"}, 400)
+
+    conditions = list(_published_filter())
+    if category:
+        conditions.append(PUBLICATION.c.category_id.in_(
+            select(CATEGORY.c.id).where(CATEGORY.c.slug == category)))
+    if kind:
+        conditions.append(PUBLICATION.c.source_type == kind)
+    try:
+        with _public_db() as db:
+            categories = _load_categories(db)
+            if categories is None:
+                return _public_json(request, {"detail": "Catalog unavailable"}, 503)
+            total = db.scalar(select(func.count()).select_from(PUBLICATION).where(*conditions))
+            items = _publication_cards(db, categories, conditions, limit, offset)
+    except SQLAlchemyError:
+        return _public_json(request, {"detail": "Catalog unavailable"}, 503)
+    return _public_json(request, {
+        "site": SITE, "items": items, "pagination": {"limit": limit, "offset": offset, "total": total},
     })

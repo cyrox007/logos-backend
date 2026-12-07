@@ -304,6 +304,7 @@ class EditorHTTPContract(TestCase):
         uid = uuid4()
         publication_id = uuid4()
         other_drafts = [uuid4() for _ in range(21)]
+        media_ids = sorted(uuid4() for _ in range(21))
         new_slug = f"new-{uuid4()}"
         denied_slug = f"denied-{uuid4()}"
         parent_id, category_id = uuid4(), uuid4()
@@ -326,6 +327,7 @@ class EditorHTTPContract(TestCase):
             key = rotate_editor_access_key(db, uid)
         def remove_user():
             with engine.begin() as conn:
+                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids})
                 conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
                              {"ids": [publication_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied)"),
@@ -357,7 +359,7 @@ class EditorHTTPContract(TestCase):
                 self.assertEqual(result.status, expected)
                 body = result.read()
                 self.assertNotIn(key.encode(), body)
-                if path.startswith("/api/editor/"):
+                if path.startswith("/api/editor/") and expected != 405:
                     self.assertEqual(result.headers["Cache-Control"], "no-store")
                 return result.headers, body
 
@@ -397,6 +399,40 @@ class EditorHTTPContract(TestCase):
         initial_item = json.loads(initial_list)["items"][0]
         self.assertEqual((initial_item["title"], initial_item["version"]), ("Черновик", 0))
         self.assertEqual(set(initial_item), {"publication_id", "title", "version", "updated_at"})
+        media = "/api/editor/media"
+        call("GET", 401, path=media)
+        call("GET", 403, path=media, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=media, cookie=given_cookie, source=None)
+        call("GET", 422, path=media + "?before=invalid", cookie=given_cookie)
+        call("GET", 422, path=media + "?before=one&before=two", cookie=given_cookie)
+        call("POST", 405, path=media, cookie=given_cookie)
+        _, empty_media = call("GET", 200, path=media, cookie=given_cookie,
+                              source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(empty_media), {"items": [], "next_before": None})
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO media_assets(id,storage_key,original_name,extension,mime_type,size_bytes,
+                                         sha256,alt_text,is_public,created_at)
+                VALUES(:id,:storage,'Иллюстрация.png','png','image/png',12,:sha,'Описание',:public,
+                       '2026-01-01T00:00:00+00:00')
+            """), [{"id": uid, "storage": f"private-key/{uid}", "sha": "a" * 64, "public": i == 0}
+                   for i, uid in enumerate(media_ids)])
+        headers, first = call("GET", 200, path=media, cookie=given_cookie)
+        self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        page = json.loads(first)
+        self.assertEqual([item["id"] for item in page["items"]], list(map(str, media_ids[:0:-1])))
+        self.assertEqual(page["items"][0], {
+            "id": str(media_ids[-1]), "name": "Иллюстрация.png", "mime_type": "image/png", "size_bytes": 12,
+            "alt_text": "Описание", "is_public": False, "created_at": "2026-01-01T00:00:00+00:00",
+        })
+        _, last = call("GET", 200, path=f"{media}?{urlencode({'before': page['next_before']})}",
+                       cookie=given_cookie)
+        last_page = json.loads(last)
+        self.assertIsNone(last_page["next_before"])
+        self.assertEqual(len(last_page["items"]), 1)
+        self.assertEqual(last_page["items"][0]["id"], str(media_ids[0]))
+        self.assertIs(last_page["items"][0]["is_public"], True)
+        call("GET", 404, path=f"/api/public/v1/sites/logos/media/{media_ids[-1]}")
         history = f"{draft}/revisions"
         call("GET", 401, path=history)
         call("GET", 403, path=history, cookie=given_cookie, source="https://elsewhere.test")
@@ -586,6 +622,7 @@ class EditorHTTPContract(TestCase):
             """), {"id": publication_id}).scalar_one(), 22)
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
+        call("GET", 401, path=media, cookie=given_cookie)
         call("GET", 401, path=preview, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):

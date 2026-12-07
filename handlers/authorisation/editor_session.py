@@ -24,6 +24,7 @@ from components.editorial_drafts import (
     DraftCategoryInvalid, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
     list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_reading_html, save_draft,
 )
+from components.editorial_media import list_editor_media
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -136,6 +137,14 @@ def _list_drafts(token, before):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
         result = list_editor_drafts(db, before=before)
+        resolve_editor(db, token)
+        return result
+
+
+def _list_media(token, before):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        result = list_editor_media(db, before=before)
         resolve_editor(db, token)
         return result
 
@@ -258,6 +267,26 @@ def build_router(origin):
         except (DraftNotFound, SQLAlchemyError):
             return _error(503, "Черновики временно недоступны")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.get("/media")
+    async def get_media(request: Request):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Медиатека доступна только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        if query and (len(query) != 1 or query[0][0] != "before"):
+            return _error(422, "Для списка медиа допустим только один параметр before")
+        try:
+            result = await run_in_threadpool(_list_media, token, query[0][1] if query else None)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except ValueError:
+            return _error(422, "Некорректный курсор медиатеки")
+        except SQLAlchemyError:
+            return _error(503, "Медиатека временно недоступна")
+        return JSONResponse(result, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
 
     @router.post("/drafts")
     async def post_draft(request: Request):

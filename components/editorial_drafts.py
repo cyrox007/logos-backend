@@ -75,7 +75,7 @@ def read_draft(session: Session, publication_id: UUID) -> Draft:
     return _read(session, publication_id, lock=False)
 
 
-def _parse_draft_cursor(value):
+def parse_editor_cursor(value):
     try:
         if len(value) > 80:
             raise ValueError
@@ -86,7 +86,7 @@ def _parse_draft_cursor(value):
             raise ValueError
         return stamp, uid
     except (ValueError, OverflowError):
-        raise ValueError("Некорректный курсор списка черновиков") from None
+        raise ValueError("Некорректный курсор") from None
 
 
 def list_editor_drafts(session: Session, *, before: str | None):
@@ -100,7 +100,7 @@ def list_editor_drafts(session: Session, *, before: str | None):
         ))
     ).where(pub.is_published.is_(False))
     if before is not None:
-        q = q.where(tuple_(changed, pub.id) < tuple_(*_parse_draft_cursor(before)))
+        q = q.where(tuple_(changed, pub.id) < tuple_(*parse_editor_cursor(before)))
     rows = session.execute(q.order_by(changed.desc(), pub.id.desc()).limit(_DRAFT_PAGE_SIZE + 1)).all()
     if any(name is None or stamp is None for _, name, _, stamp in rows):
         raise DraftNotFound("Текущая версия черновика недоступна")

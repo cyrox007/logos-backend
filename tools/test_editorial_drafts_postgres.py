@@ -439,6 +439,11 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(last_page["items"][0]["id"], str(media_ids[0]))
         self.assertIs(last_page["items"][0]["is_public"], True)
         call("GET", 404, path=f"/api/public/v1/sites/logos/media/{media_ids[-1]}")
+        for asset_id in (str(media_ids[0]), str(media_ids[-1]), str(uuid4()), "invalid"):
+            media_probe = f"{media}/{asset_id}/preview"
+            call("GET", 404, path=media_probe, cookie=given_cookie)
+            call("GET", 401, path=media_probe)
+
         with BytesIO() as raw:
             metadata = PngImagePlugin.PngInfo()
             metadata.add_text("Comment", "synthetic-hidden-marker")
@@ -484,6 +489,25 @@ class EditorHTTPContract(TestCase):
             with Image.open(BytesIO(saved_bytes)) as image:
                 self.assertEqual((image.mode, image.size), (mode, size))
                 self.assertEqual(len(image.getexif()), 0)
+            media_probe = f"{media}/{asset_uid}/preview"
+            call("GET", 401, path=media_probe)
+            call("GET", 403, path=media_probe, cookie=given_cookie, source=None)
+            call("GET", 403, path=media_probe, cookie=given_cookie, source=None, fetch_site="cross-site")
+            call("GET", 403, path=media_probe, cookie=given_cookie, source="https://elsewhere.test",
+                 fetch_site="same-origin")
+            call("GET", 422, path=media_probe + "?download=1", cookie=given_cookie)
+            call("POST", 405, path=media_probe, cookie=given_cookie)
+            headers, preview_bytes = call("GET", 200, path=media_probe, cookie=given_cookie,
+                                          source=None, fetch_site="same-origin")
+            self.assertEqual(preview_bytes, saved_bytes)
+            self.assertEqual(headers["Content-Length"], str(len(saved_bytes)))
+            self.assertEqual(headers["Content-Type"], mime)
+            self.assertEqual(headers["Content-Disposition"], "inline")
+            self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertIsNone(headers["ETag"])
+            self.assertIsNone(headers["Access-Control-Allow-Origin"])
             for path in (f"/api/public/v1/sites/logos/media/{asset_uid}", f"/static/{row.storage_key}",
                          f"/api/editor/media/{asset_uid}"):
                 call("GET", 404, path=path, registered=False)
@@ -692,6 +716,7 @@ class EditorHTTPContract(TestCase):
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         call("GET", 401, path=media, cookie=given_cookie)
         call("POST", 401, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
+        call("GET", 401, path=media_probe, cookie=given_cookie)
         call("GET", 401, path=preview, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):

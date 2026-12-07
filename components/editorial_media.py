@@ -54,6 +54,17 @@ def list_editor_media(session, *, before):
     return {"items": items, "next_before": next_before}
 
 
+def read_editor_image(session, asset_id):
+    """Только заново сохранённые приватные байты, без перехода к storage_key."""
+    m = _MEDIA.c
+    return session.execute(
+        select(m.mime_type, m.private_image).where(
+            m.id == asset_id, m.is_public.is_(False), m.private_image.is_not(None),
+            m.mime_type.in_(tuple(_FORMATS)), m.size_bytes.between(1, MAX_IMAGE_BYTES),
+        )
+    ).one_or_none()
+
+
 def prepare_editor_image(raw, mime, filename):
     """Принимает только одно статическое PNG/JPEG, сохраняет заново без метаданных."""
     if mime not in _FORMATS or not 1 <= len(raw) <= MAX_IMAGE_BYTES or len(filename) > 1600:

@@ -25,7 +25,7 @@ from components.editorial_drafts import (
     list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_reading_html, save_draft,
 )
 from components.editorial_media import (
-    MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, store_editor_image,
+    MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, read_editor_image, store_editor_image,
 )
 from database import Database
 
@@ -159,6 +159,20 @@ def _list_media(token, before):
         result = list_editor_media(db, before=before)
         resolve_editor(db, token)
         return result
+
+
+def _preview_media(token, raw_id):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        try:
+            asset_id = UUID(raw_id)
+        except ValueError:
+            return None
+        if str(asset_id) != raw_id:
+            return None
+        result = read_editor_image(db, asset_id)
+        resolve_editor(db, token)
+        return (result.mime_type, bytes(result.private_image)) if result is not None else None
 
 
 def _require_media_editor(token):
@@ -314,6 +328,29 @@ def build_router(origin):
         except SQLAlchemyError:
             return _error(503, "Медиатека временно недоступна")
         return JSONResponse(result, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
+
+    @router.get("/media/{asset_id}/preview")
+    async def preview_media(request: Request, asset_id: str):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Предпросмотр доступен только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        if request.query_params:
+            return _error(422, "Предпросмотр не принимает параметры")
+        try:
+            result = await run_in_threadpool(_preview_media, token, asset_id)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except SQLAlchemyError:
+            return _error(503, "Медиатека временно недоступна")
+        if result is None:
+            return _error(404, "Изображение не найдено")
+        mime, data = result
+        return Response(data, media_type=mime, headers={
+            **_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow",
+            "Cross-Origin-Resource-Policy": "same-origin", "Content-Disposition": "inline",
+        })
 
     @router.post("/media")
     async def upload_media(request: Request):

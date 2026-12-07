@@ -17,11 +17,15 @@ _MAX_CONTENT_BYTES = 256 * 1024
 _HISTORY_PAGE_SIZE = 20
 _DRAFT_PAGE_SIZE = 20
 _PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+CATEGORY = table(
+    "categories", column("id", Uuid), column("slug"), column("parent_id", Uuid),
+    column("title"), column("description"),
+)
 _PUBLICATIONS = table(
     "publications", column("id", Uuid), column("is_published"),
     column("draft_version", Integer), column("title"), column("content"),
     column("published_at"), column("updated_at", DateTime(timezone=True)),
-    column("slug"), column("source_type"),
+    column("slug"), column("source_type"), column("category_id", Uuid),
 )
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
@@ -169,16 +173,36 @@ def _draft_title(title):
     return title
 
 
-def create_draft(session: Session, *, slug: str, title: str) -> Draft:
+class DraftCategoryInvalid(ValueError):
+    """Категория отсутствует или передан некорректный идентификатор."""
+
+
+def create_draft(session: Session, *, slug: str, title: str, category_id: str | None = None) -> Draft:
     """Создать пустой материал; допуск и транзакция принадлежат вызывающему коду."""
     title = _draft_title(title)
     if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
         raise ValueError("Некорректный адрес материала")
 
+    category = None
+    if category_id is not None:
+        if not isinstance(category_id, str) or len(category_id) != 36:
+            raise DraftCategoryInvalid
+        try:
+            category = UUID(category_id)
+        except ValueError:
+            raise DraftCategoryInvalid from None
+        if str(category) != category_id:
+            raise DraftCategoryInvalid
+        # До INSERT защищаем существующую ссылку от удаления в другой транзакции.
+        found = session.execute(select(CATEGORY.c.id).where(CATEGORY.c.id == category)
+                                .with_for_update(read=True, key_share=True)).scalar_one_or_none()
+        if found is None:
+            raise DraftCategoryInvalid
+
     pub = _PUBLICATIONS.c
     result = session.execute(pg_insert(_PUBLICATIONS).values(
         id=uuid4(), slug=slug, title=title, content="", source_type="article",
-        is_published=False, published_at=None, draft_version=0,
+        is_published=False, published_at=None, draft_version=0, category_id=category,
     ).on_conflict_do_nothing(index_elements=[pub.slug]).returning(pub.id)).scalar_one_or_none()
     if result is None:
         raise PublicationSlugTaken

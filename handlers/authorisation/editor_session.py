@@ -21,7 +21,7 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
+    DraftCategoryInvalid, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
     list_editor_drafts, publish_draft, read_draft, read_draft_revision, save_draft,
 )
 from database import Database
@@ -266,14 +266,17 @@ def build_router(origin):
         payload, error = await _read_json(request, _MAX_CREATE_DRAFT_BODY)
         if error is not None:
             return error
-        if not isinstance(payload, dict) or set(payload) != {"slug", "title"}:
-            return _error(422, "Укажите только название и адрес черновика")
+        required = {"slug", "title"}
+        if not isinstance(payload, dict) or not (required <= payload.keys() <= required | {"category_id"}):
+            return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
         try:
             result = await run_in_threadpool(_create_draft, token, payload)
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except PublicationSlugTaken:
             return _error(409, "Этот адрес материала уже занят")
+        except DraftCategoryInvalid:
+            return _error(422, "Выберите существующую категорию")
         except ValueError:
             return _error(422, "Проверьте название и адрес черновика")
         except SQLAlchemyError:

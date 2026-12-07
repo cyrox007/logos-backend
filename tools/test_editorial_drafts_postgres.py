@@ -124,6 +124,8 @@ class DraftContract(TestCase):
             self.assertEqual(read_draft(session, winner.publication_id), winner)
             self.assertEqual(session.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
                                              {"slug": slug}).scalar_one(), 1)
+            self.assertIsNone(session.execute(text("SELECT category_id FROM publications WHERE slug=:slug"),
+                                              {"slug": slug}).scalar_one())
 
     def test_published_missing_and_invalid_rejected(self):
         with Session(self.engine) as session, session.begin():
@@ -304,7 +306,12 @@ class EditorHTTPContract(TestCase):
         other_drafts = [uuid4() for _ in range(21)]
         new_slug = f"new-{uuid4()}"
         denied_slug = f"denied-{uuid4()}"
+        parent_id, category_id = uuid4(), uuid4()
         with Session(engine) as db, db.begin():
+            db.execute(text("INSERT INTO categories(id,slug,title) VALUES(:id,:slug,'Раздел')"),
+                       {"id": parent_id, "slug": f"parent-{parent_id}"})
+            db.execute(text("INSERT INTO categories(id,slug,title,parent_id) VALUES(:id,:slug,'Подраздел',:parent)"),
+                       {"id": category_id, "slug": f"child-{category_id}", "parent": parent_id})
             db.execute(text("""
                 INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
                                   role,user_image,status,register_date,is_deleted)
@@ -323,6 +330,8 @@ class EditorHTTPContract(TestCase):
                              {"ids": [publication_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied)"),
                              {"new": new_slug, "denied": denied_slug})
+                conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": category_id})
+                conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": parent_id})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
         self.addCleanup(remove_user)
 
@@ -495,12 +504,16 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(json.loads(empty_list), {"items": [], "next_before": None})
         call("GET", 404, path=history, cookie=given_cookie)
         call("GET", 404, path=history + "/1", cookie=given_cookie)
-        create = {"slug": new_slug, "title": "  Новый материал  "}
+        create = {"slug": new_slug, "title": "  Новый материал  ", "category_id": str(category_id)}
+        _, categories = call("GET", 200, path="/api/public/v1/sites/logos/categories")
+        child = next(c for c in json.loads(categories)["items"] if c["id"] == str(category_id))
+        self.assertEqual(child["parent_id"], str(parent_id))
         call("POST", 401, create, path=drafts)
         call("POST", 403, create, path=drafts, cookie=given_cookie, source=None)
         call("POST", 403, create, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
         for invalid in [{"title": " "}, {"title": False}, {"slug": "bad/path"},
-                        {"slug": "UPPER"}, {"is_published": True}, {"title": "ф" * 256}]:
+                        {"slug": "UPPER"}, {"is_published": True}, {"title": "ф" * 256},
+                        {"category_id": True}, {"category_id": "not-a-uuid"}, {"category_id": str(uuid4())}]:
             call("POST", 422, {**create, **invalid}, path=drafts, cookie=given_cookie)
         call("POST", 413, {**create, "title": "x" * 4100}, path=drafts, cookie=given_cookie)
         call("POST", 409, {**create, "slug": "stable-fixture"}, path=drafts, cookie=given_cookie)
@@ -509,7 +522,8 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(set(fresh), {"publication_id", "version"})
         self.assertEqual(fresh["version"], 0)
         new_draft = f"{drafts}/{fresh['publication_id']}"
-        call("POST", 409, {**create, "title": "Не перезаписывать"}, path=drafts, cookie=given_cookie)
+        call("POST", 409, {**create, "title": "Не перезаписывать", "category_id": None},
+             path=drafts, cookie=given_cookie)
         _, fresh_state = call("GET", 200, path=new_draft, cookie=given_cookie)
         self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": ""})
         _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
@@ -528,6 +542,11 @@ class EditorHTTPContract(TestCase):
                 FROM publications WHERE slug=:slug
             """), {"slug": new_slug}).one()
             self.assertEqual(tuple(row), (1, False, None, 1))
+            self.assertEqual(db.execute(text("SELECT category_id FROM publications WHERE slug=:slug"),
+                                        {"slug": new_slug}).scalar_one(), category_id)
+        call("POST", 200, {"expected_version": 1}, path=new_draft + "/publish", cookie=given_cookie)
+        _, assigned_public = call("GET", 200, path=fresh_public)
+        self.assertEqual(json.loads(assigned_public)["item"]["category"], child)
 
         with Session(engine) as db:
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),

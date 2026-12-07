@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from settings import config
 
 from components.auth.decorators import get_session
+from components.editorial_drafts import CATEGORY
 
 @get_session
 async def get_main_content(request: Request, db_session = None):
@@ -32,9 +33,6 @@ PUBLICATION = table("publications", *(column(key) for key in
     ("id", "slug", "title", "source_type", "category_id", "published_at",
      "created_at", "updated_at", "is_published", "content")))
 PUBLICATION_CARD_COLUMNS = tuple(col for col in PUBLICATION.c if col.key != "content")
-CATEGORY = table("categories", *(column(key) for key in
-                                ("id", "slug", "parent_id", "title", "description")))
-
 
 @lru_cache(maxsize=1)
 def _public_content_engine():

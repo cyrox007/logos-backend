@@ -11,7 +11,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from components.editorial_drafts import DraftConflict, DraftNotFound, publish_draft, read_draft, save_draft
+from components.editorial_drafts import (
+    DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, publish_draft, read_draft, save_draft,
+)
 from components.auth.editor_sessions import (
     EditorAccessDenied, issue_after_verified_login, login_with_editor_access_key,
     resolve_editor, revoke_editor_session, rotate_editor_access_key,
@@ -96,6 +98,32 @@ class DraftContract(TestCase):
         winner = next(title for state, _, title in outcomes if state == "saved")
         with Session(self.engine) as session:
             self.assertEqual(read_draft(session, self.draft_id).title, winner)
+
+    def test_two_creations_do_not_reuse_or_overwrite_slug(self):
+        slug = f"concurrent-{self.draft_id}"
+        ready = Barrier(2)
+
+        def remove_created():
+            with self.engine.begin() as conn:
+                conn.execute(text("DELETE FROM publications WHERE slug=:slug"), {"slug": slug})
+        self.addCleanup(remove_created)
+
+        def tab(title):
+            with Session(self.engine) as session, session.begin():
+                ready.wait(timeout=5)
+                try:
+                    return create_draft(session, slug=slug, title=title)
+                except PublicationSlugTaken:
+                    return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(tab, ("Вкладка A", "Вкладка B")))
+        self.assertEqual(outcomes.count(None), 1)
+        winner = next(draft for draft in outcomes if draft is not None)
+        with Session(self.engine) as session:
+            self.assertEqual(read_draft(session, winner.publication_id), winner)
+            self.assertEqual(session.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
+                                             {"slug": slug}).scalar_one(), 1)
 
     def test_published_missing_and_invalid_rejected(self):
         with Session(self.engine) as session, session.begin():
@@ -274,6 +302,8 @@ class EditorHTTPContract(TestCase):
         uid = uuid4()
         publication_id = uuid4()
         other_drafts = [uuid4() for _ in range(21)]
+        new_slug = f"new-{uuid4()}"
+        denied_slug = f"denied-{uuid4()}"
         with Session(engine) as db, db.begin():
             db.execute(text("""
                 INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
@@ -291,6 +321,8 @@ class EditorHTTPContract(TestCase):
             with engine.begin() as conn:
                 conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
                              {"ids": [publication_id, *other_drafts]})
+                conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied)"),
+                             {"new": new_slug, "denied": denied_slug})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
         self.addCleanup(remove_user)
 
@@ -463,6 +495,40 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(json.loads(empty_list), {"items": [], "next_before": None})
         call("GET", 404, path=history, cookie=given_cookie)
         call("GET", 404, path=history + "/1", cookie=given_cookie)
+        create = {"slug": new_slug, "title": "  Новый материал  "}
+        call("POST", 401, create, path=drafts)
+        call("POST", 403, create, path=drafts, cookie=given_cookie, source=None)
+        call("POST", 403, create, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
+        for invalid in [{"title": " "}, {"title": False}, {"slug": "bad/path"},
+                        {"slug": "UPPER"}, {"is_published": True}, {"title": "ф" * 256}]:
+            call("POST", 422, {**create, **invalid}, path=drafts, cookie=given_cookie)
+        call("POST", 413, {**create, "title": "x" * 4100}, path=drafts, cookie=given_cookie)
+        call("POST", 409, {**create, "slug": "stable-fixture"}, path=drafts, cookie=given_cookie)
+        _, created = call("POST", 201, create, path=drafts, cookie=given_cookie)
+        fresh = json.loads(created)
+        self.assertEqual(set(fresh), {"publication_id", "version"})
+        self.assertEqual(fresh["version"], 0)
+        new_draft = f"{drafts}/{fresh['publication_id']}"
+        call("POST", 409, {**create, "title": "Не перезаписывать"}, path=drafts, cookie=given_cookie)
+        _, fresh_state = call("GET", 200, path=new_draft, cookie=given_cookie)
+        self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": ""})
+        _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
+                         [fresh["publication_id"]])
+        fresh_public = f"/api/public/v1/sites/logos/publications/{new_slug}"
+        call("GET", 404, path=fresh_public)
+        call("POST", 422, {"expected_version": 0}, path=new_draft + "/publish", cookie=given_cookie)
+        _, saved_new = call("PUT", 200, {"expected_version": 0, "title": "Новый материал",
+                                        "content": "Рабочий текст"}, path=new_draft, cookie=given_cookie)
+        self.assertEqual(json.loads(saved_new)["version"], 1)
+        call("GET", 404, path=fresh_public)
+        with Session(engine) as db:
+            row = db.execute(text("""
+                SELECT count(*), bool_or(is_published), max(published_at), max(draft_version)
+                FROM publications WHERE slug=:slug
+            """), {"slug": new_slug}).one()
+            self.assertEqual(tuple(row), (1, False, None, 1))
+
         with Session(engine) as db:
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
                                    {"id": publication_id}).scalar_one()
@@ -485,6 +551,10 @@ class EditorHTTPContract(TestCase):
         call("GET", 401, path=history, cookie=given_cookie)
         call("GET", 401, path=history + "/1", cookie=given_cookie)
         call("POST", 401, reviewed, path=publish, cookie=given_cookie)
+        call("POST", 401, {**create, "slug": denied_slug}, path=drafts, cookie=given_cookie)
+        with Session(engine) as db:
+            self.assertEqual(db.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
+                                        {"slug": denied_slug}).scalar_one(), 0)
         call("DELETE", 204, cookie=given_cookie)
         for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
             call("POST", 401, {"access_key": "test-key-not-issued"})

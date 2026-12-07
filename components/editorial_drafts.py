@@ -1,11 +1,13 @@
 """Хранилище и публикация редакционных черновиков. Не является HTTP API."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, select, table, tuple_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
@@ -14,10 +16,12 @@ _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 256 * 1024
 _HISTORY_PAGE_SIZE = 20
 _DRAFT_PAGE_SIZE = 20
+_PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _PUBLICATIONS = table(
     "publications", column("id", Uuid), column("is_published"),
     column("draft_version", Integer), column("title"), column("content"),
     column("published_at"), column("updated_at", DateTime(timezone=True)),
+    column("slug"), column("source_type"),
 )
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
@@ -151,6 +155,36 @@ def read_draft_revision(session: Session, publication_id: UUID, version: int):
             "content": row.content, "created_at": row.created_at.isoformat()}
 
 
+class PublicationSlugTaken(Exception):
+    """Адрес уже зарезервирован, существующий материал не меняем."""
+
+
+def _draft_title(title):
+    if not isinstance(title, str):
+        raise ValueError("Название должно быть строкой")
+    title = title.strip()
+    if not title or len(title) > 255 or "\0" in title:
+        raise ValueError("Некорректное название материала")
+    title.encode("utf-8")
+    return title
+
+
+def create_draft(session: Session, *, slug: str, title: str) -> Draft:
+    """Создать пустой материал; допуск и транзакция принадлежат вызывающему коду."""
+    title = _draft_title(title)
+    if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
+        raise ValueError("Некорректный адрес материала")
+
+    pub = _PUBLICATIONS.c
+    result = session.execute(pg_insert(_PUBLICATIONS).values(
+        id=uuid4(), slug=slug, title=title, content="", source_type="article",
+        is_published=False, published_at=None, draft_version=0,
+    ).on_conflict_do_nothing(index_elements=[pub.slug]).returning(pub.id)).scalar_one_or_none()
+    if result is None:
+        raise PublicationSlugTaken
+    return Draft(result, 0, title, "")
+
+
 def save_draft(
     session: Session, publication_id: UUID, *, expected_version: int,
     editor_uid: UUID, title: str, content: str,
@@ -160,11 +194,9 @@ def save_draft(
         raise ValueError("Некорректная версия черновика")
     if not isinstance(editor_uid, UUID):
         raise ValueError("Не задан идентификатор редактора")
-    if not isinstance(title, str) or not isinstance(content, str):
-        raise ValueError("Название и текст должны быть строками")
-    title = title.strip()
-    if not title or len(title) > 255 or "\0" in title:
-        raise ValueError("Некорректное название материала")
+    title = _draft_title(title)
+    if not isinstance(content, str):
+        raise ValueError("Текст должен быть строкой")
     if "\0" in content or len(content.encode("utf-8")) > _MAX_CONTENT_BYTES:
         raise ValueError("Текст превышает допустимый размер или содержит недопустимый символ")
 

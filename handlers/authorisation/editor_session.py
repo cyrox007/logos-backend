@@ -21,8 +21,8 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    DraftConflict, DraftNotFound, list_draft_revisions, list_editor_drafts, publish_draft, read_draft,
-    read_draft_revision, save_draft,
+    DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
+    list_editor_drafts, publish_draft, read_draft, read_draft_revision, save_draft,
 )
 from database import Database
 
@@ -30,6 +30,7 @@ _COOKIE = "__Secure-logos-editor"
 _COOKIE_PATH = "/api/editor"
 _MAX_BODY = 256
 _MAX_DRAFT_BODY = 1600 * 1024
+_MAX_CREATE_DRAFT_BODY = 4096
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -121,6 +122,14 @@ def _publish(token, publication_id, payload):
     with Database.connect_database(editor=True) as db, db.begin():
         return publish_draft(db, _publication_id(publication_id),
                              expected_version=payload["expected_version"], editor_token=token)
+
+
+def _create_draft(token, payload):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        result = create_draft(db, **payload)
+        resolve_editor(db, token)
+        return result
 
 
 def _list_drafts(token, before):
@@ -246,6 +255,31 @@ def build_router(origin):
         except (DraftNotFound, SQLAlchemyError):
             return _error(503, "Черновики временно недоступны")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/drafts")
+    async def post_draft(request: Request):
+        if not allowed(request):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, _MAX_CREATE_DRAFT_BODY)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict) or set(payload) != {"slug", "title"}:
+            return _error(422, "Укажите только название и адрес черновика")
+        try:
+            result = await run_in_threadpool(_create_draft, token, payload)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except PublicationSlugTaken:
+            return _error(409, "Этот адрес материала уже занят")
+        except ValueError:
+            return _error(422, "Проверьте название и адрес черновика")
+        except SQLAlchemyError:
+            return _error(503, "Не удалось создать черновик")
+        return JSONResponse({"publication_id": str(result.publication_id), "version": result.version},
+                            status_code=201, headers=_PRIVATE_HEADERS)
 
     @router.get("/drafts/{publication_id}")
     async def get_draft(request: Request, publication_id: str):

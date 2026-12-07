@@ -269,7 +269,8 @@ class _ReadingHtml(HTMLParser):
     """Rebuild only passive typography; attributes, links and media are not published yet."""
 
     tags = frozenset({"p", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
-                      "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li"})
+                      "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li",
+                      "table", "thead", "tbody", "tr", "th", "td"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
     def __init__(self):
@@ -283,6 +284,10 @@ class _ReadingHtml(HTMLParser):
         elif not self.suppressed and (tag in self.tags or tag == "br"):
             if tag == "ol" and ("data-logos-block", "flow") in attrs:
                 self.parts.append('<ol data-logos-block="flow" role="list">')
+            elif tag == "table" and ("data-logos-block", "table") in attrs:
+                self.parts.append('<table data-logos-block="table">')
+            elif tag == "blockquote" and ("data-logos-block", "callout") in attrs:
+                self.parts.append('<blockquote data-logos-block="callout">')
             else:
                 self.parts.append(f"<{tag}>")
 

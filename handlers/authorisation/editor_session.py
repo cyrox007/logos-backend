@@ -20,7 +20,10 @@ from components.auth.editor_sessions import (
     resolve_editor,
     revoke_editor_session,
 )
-from components.editorial_drafts import DraftConflict, DraftNotFound, publish_draft, read_draft, save_draft
+from components.editorial_drafts import (
+    DraftConflict, DraftNotFound, list_draft_revisions, publish_draft, read_draft,
+    read_draft_revision, save_draft,
+)
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -120,6 +123,24 @@ def _publish(token, publication_id, payload):
                              expected_version=payload["expected_version"], editor_token=token)
 
 
+def _history(token, publication_id, *, before=None, version=None):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        uid = _publication_id(publication_id)
+
+        def parse(value):
+            if not (len(value) <= 10 and value.isascii() and value.isdecimal()):
+                raise ValueError("Некорректная версия черновика")
+            return int(value)
+
+        if version is not None:
+            result = read_draft_revision(db, uid, parse(version))
+        else:
+            result = list_draft_revisions(db, uid, before=parse(before) if before is not None else None)
+        resolve_editor(db, token)
+        return result
+
+
 def build_router(origin):
     parts = _origin_parts(origin)
     if parts is None:
@@ -203,6 +224,36 @@ def build_router(origin):
         if not allowed(request, same_origin_read=True):
             return _error(403, "Черновики доступны только на сайте Логоса")
         return await draft_response(request, publication_id)
+
+    async def history_response(request, publication_id, version=None):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        if query and (version is not None or len(query) != 1 or query[0][0] != "before"):
+            return _error(422, "Для списка версий допустим только один параметр before")
+        try:
+            result = await run_in_threadpool(_history, token, publication_id,
+                                             before=query[0][1] if query else None, version=version)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftNotFound:
+            return _error(404, "Черновик или версия не найдены")
+        except ValueError:
+            return _error(422, "Некорректная версия черновика")
+        except SQLAlchemyError:
+            return _error(503, "Черновики временно недоступны")
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/revisions")
+    async def list_revisions(request: Request, publication_id: str):
+        return await history_response(request, publication_id)
+
+    @router.get("/drafts/{publication_id}/revisions/{version}")
+    async def get_revision(request: Request, publication_id: str, version: str):
+        return await history_response(request, publication_id, version)
 
     @router.put("/drafts/{publication_id}")
     async def put_draft(request: Request, publication_id: str):

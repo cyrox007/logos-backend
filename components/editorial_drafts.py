@@ -4,13 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import Integer, Uuid, column, func, insert, select, table, update
+from sqlalchemy import DateTime, Integer, Uuid, and_, column, func, insert, select, table, update
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
 
 _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 256 * 1024
+_HISTORY_PAGE_SIZE = 20
 _PUBLICATIONS = table(
     "publications", column("id", Uuid), column("is_published"),
     column("draft_version", Integer), column("title"), column("content"),
@@ -19,6 +20,7 @@ _PUBLICATIONS = table(
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
     column("editor_uid", Uuid), column("title"), column("content"),
+    column("created_at", DateTime(timezone=True)),
 )
 
 
@@ -59,6 +61,51 @@ def _read(session: Session, publication_id: UUID, *, lock: bool) -> Draft:
 def read_draft(session: Session, publication_id: UUID) -> Draft:
     """Вызывающий код обязан отдельно проверить редакционные права."""
     return _read(session, publication_id, lock=False)
+
+
+def _draft_revisions(publication_id: UUID):
+    pub, rev = _PUBLICATIONS.c, _REVISIONS.c
+    return (rev.publication_id == pub.id, rev.version <= pub.draft_version), (
+        pub.id == publication_id, pub.is_published.is_(False),
+    )
+
+
+def list_draft_revisions(session: Session, publication_id: UUID, *, before: int | None):
+    """Только метаданные сохранённых версий; права проверяет вызывающий код."""
+    pub, rev = _PUBLICATIONS.c, _REVISIONS.c
+    revisions, draft = _draft_revisions(publication_id)
+    if before is not None:
+        if type(before) is not int or not 1 <= before <= _MAX_VERSION:
+            raise ValueError("Некорректная версия черновика")
+        revisions += (rev.version < before,)
+    rows = session.execute(
+        select(pub.draft_version, rev.version, rev.title, rev.created_at)
+        .select_from(_PUBLICATIONS.outerjoin(_REVISIONS, and_(*revisions)))
+        .where(*draft).order_by(rev.version.desc()).limit(_HISTORY_PAGE_SIZE + 1)
+    ).all()
+    if not rows:
+        raise DraftNotFound("Черновик не найден")
+    items = [{"version": version, "title": title, "created_at": created_at.isoformat()}
+             for _, version, title, created_at in rows[:_HISTORY_PAGE_SIZE] if version is not None]
+    return {"publication_id": str(publication_id), "current_version": rows[0].draft_version,
+            "items": items, "next_before": items[-1]["version"] if len(rows) > _HISTORY_PAGE_SIZE else None}
+
+
+def read_draft_revision(session: Session, publication_id: UUID, version: int):
+    """Точная сохранённая версия без идентификатора редактора."""
+    if type(version) is not int or not 1 <= version <= _MAX_VERSION:
+        raise ValueError("Некорректная версия черновика")
+    rev = _REVISIONS.c
+    revisions, draft = _draft_revisions(publication_id)
+    row = session.execute(
+        select(rev.version, rev.title, rev.content, rev.created_at)
+        .select_from(_PUBLICATIONS.join(_REVISIONS, and_(*revisions)))
+        .where(*draft, rev.version == version)
+    ).one_or_none()
+    if row is None:
+        raise DraftNotFound("Версия черновика не найдена")
+    return {"publication_id": str(publication_id), "version": row.version, "title": row.title,
+            "content": row.content, "created_at": row.created_at.isoformat()}
 
 
 def save_draft(

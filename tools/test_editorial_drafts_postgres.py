@@ -1,5 +1,6 @@
 """Интеграционный тест на отдельной БД с применёнными миграциями."""
 import os
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from threading import Barrier
@@ -344,6 +345,14 @@ class EditorHTTPContract(TestCase):
         _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
         self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
                                               "title": "Черновик", "content": "Начальный текст"})
+        history = f"{draft}/revisions"
+        call("GET", 401, path=history)
+        call("GET", 403, path=history, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=history + "/1", cookie=given_cookie, source=None)
+        _, empty = call("GET", 200, path=history, cookie=given_cookie, source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(empty), {"publication_id": str(publication_id), "current_version": 0,
+                                            "items": [], "next_before": None})
+        call("GET", 404, path=history + "/1", cookie=given_cookie)
         update = {"expected_version": 0, "title": "Новая версия", "content": "Рабочий текст"}
         call("PUT", 403, update, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
         call("PUT", 422, {**update, "expected_version": True}, path=draft, cookie=given_cookie)
@@ -363,22 +372,55 @@ class EditorHTTPContract(TestCase):
                 SELECT version,editor_uid FROM publication_draft_revisions WHERE publication_id=:id
             """), {"id": publication_id}).one()
             self.assertEqual(tuple(snapshot), (1, uid))
+        for version in range(2, 23):
+            _, saved = call("PUT", 200, {**update, "expected_version": version - 1,
+                            "title": f"Версия {version}"}, path=draft, cookie=given_cookie)
+            self.assertEqual(json.loads(saved)["version"], version)
+        with Session(engine) as db:
+            persisted = read_draft(db, publication_id)
+        _, history_page = call("GET", 200, path=history, cookie=given_cookie)
+        page = json.loads(history_page)
+        self.assertEqual(page["publication_id"], str(publication_id))
+        self.assertEqual(page["current_version"], 22)
+        self.assertEqual([v["version"] for v in page["items"]], list(range(22, 2, -1)))
+        self.assertEqual(page["next_before"], 3)
+        self.assertEqual(set(page["items"][0]), {"version", "title", "created_at"})
+        self.assertIsNotNone(datetime.fromisoformat(page["items"][0]["created_at"]).tzinfo)
+        _, older = call("GET", 200, path=history + "?before=3", cookie=given_cookie)
+        self.assertEqual([v["version"] for v in json.loads(older)["items"]], [2, 1])
+        self.assertIsNone(json.loads(older)["next_before"])
+        _, detail = call("GET", 200, path=history + "/1", cookie=given_cookie)
+        old = json.loads(detail)
+        self.assertEqual(set(old), {"publication_id", "version", "title", "content", "created_at"})
+        self.assertEqual((old["version"], old["title"], old["content"]),
+                         (1, update["title"], update["content"]))
+        for suffix in ["?before=0", "?before=2147483648", "?before=1&before=2", "?other=1", "/0", "/x"]:
+            call("GET", 422, path=history + suffix, cookie=given_cookie)
+        call("GET", 404, path=history + "/23", cookie=given_cookie)
+        call("GET", 404, path=f"/api/editor/drafts/{uuid4()}/revisions", cookie=given_cookie)
+        with Session(engine) as db:
+            self.assertEqual(read_draft(db, publication_id), persisted)
+            self.assertEqual(db.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).scalar_one(), 22)
         call("GET", 404, path=f"/api/editor/drafts/{uuid4()}", cookie=given_cookie)
         public = f"/api/public/v1/sites/logos/publications/draft-{publication_id}"
         publish = f"{draft}/publish"
-        reviewed = {"expected_version": 1}
+        reviewed = {"expected_version": 22}
         call("POST", 401, reviewed, path=publish)
         call("POST", 403, reviewed, path=publish, cookie=given_cookie, source=None)
         call("POST", 422, {"expected_version": True}, path=publish, cookie=given_cookie)
         _, stale = call("POST", 409, {"expected_version": 0}, path=publish, cookie=given_cookie)
-        self.assertEqual(json.loads(stale)["current_version"], 1)
+        self.assertEqual(json.loads(stale)["current_version"], 22)
         call("GET", 404, path=public)
         _, published = call("POST", 200, reviewed, path=publish, cookie=given_cookie)
-        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 1})
+        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 22})
         _, public_data = call("GET", 200, path=public)
         public_item = json.loads(public_data)["item"]
-        self.assertEqual((public_item["title"], public_item["content"]), (update["title"], update["content"]))
+        self.assertEqual((public_item["title"], public_item["content"]), (persisted.title, persisted.content))
         call("GET", 404, path=draft, cookie=given_cookie)
+        call("GET", 404, path=history, cookie=given_cookie)
+        call("GET", 404, path=history + "/1", cookie=given_cookie)
         with Session(engine) as db:
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
                                    {"id": publication_id}).scalar_one()
@@ -390,13 +432,15 @@ class EditorHTTPContract(TestCase):
             self.assertEqual(same_time, timestamp)
             self.assertEqual(db.execute(text("""
                 SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
-            """), {"id": publication_id}).scalar_one(), 1)
+            """), {"id": publication_id}).scalar_one(), 22)
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):
             resolve_editor(db, editor.value)
         call("GET", 401, path=draft, cookie=given_cookie)
+        call("GET", 401, path=history, cookie=given_cookie)
+        call("GET", 401, path=history + "/1", cookie=given_cookie)
         call("POST", 401, reviewed, path=publish, cookie=given_cookie)
         call("DELETE", 204, cookie=given_cookie)
         for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.

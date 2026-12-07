@@ -540,14 +540,19 @@ class EditorHTTPContract(TestCase):
         fresh_public = f"/api/public/v1/sites/logos/publications/{new_slug}"
         call("GET", 404, path=fresh_public)
         call("POST", 422, {"expected_version": 0}, path=new_draft + "/publish", cookie=given_cookie)
-        source_markup = '<h2 class="editor-only">Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+        passive_prose = '<h2>Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+        flow_rows = '<li><strong>Первый</strong><p>Текст &amp; детали</p></li><li><strong>Второй</strong></li>'
+        source_markup = ('<h2 class="editor-only">Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+                         '<ol data-logos-block="flow" class="not-public">' + flow_rows + '</ol>'
+                         '<ol data-logos-block="other"><li>Обычный список</li></ol>')
         _, saved_new = call("PUT", 200, {"expected_version": 0, "title": "Новый материал",
                                         "content": source_markup}, path=new_draft, cookie=given_cookie)
         self.assertEqual(json.loads(saved_new)["version"], 1)
         _, saved_preview = call("GET", 200, path=preview, cookie=given_cookie, source=None, fetch_site="same-origin")
         passive = json.loads(saved_preview)
         self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал",
-                                   "html": "<h2>Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>"})
+                                   "html": passive_prose + '<ol data-logos-block="flow" role="list">'
+                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>"})
         call("GET", 404, path=fresh_public)
         with Session(engine) as db:
             row = db.execute(text("""

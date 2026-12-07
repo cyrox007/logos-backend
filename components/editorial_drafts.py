@@ -277,11 +277,14 @@ class _ReadingHtml(HTMLParser):
         self.parts = []
         self.suppressed = []
 
-    def handle_starttag(self, tag, _attrs):
+    def handle_starttag(self, tag, attrs):
         if tag in self.hidden:
             self.suppressed.append(tag)
         elif not self.suppressed and (tag in self.tags or tag == "br"):
-            self.parts.append(f"<{tag}>")
+            if tag == "ol" and ("data-logos-block", "flow") in attrs:
+                self.parts.append('<ol data-logos-block="flow" role="list">')
+            else:
+                self.parts.append(f"<{tag}>")
 
     def handle_endtag(self, tag):
         if self.suppressed:

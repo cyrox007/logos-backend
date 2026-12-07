@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from threading import Barrier
 from unittest import TestCase, skipUnless
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -287,11 +287,15 @@ class EditorHTTPContract(TestCase):
     def test_key_cookie_versioned_draft_publication_and_logout(self):
         import json
         import ssl
+        from hashlib import sha256
+        from io import BytesIO
         from http.cookies import SimpleCookie
         from pathlib import Path
         from urllib.error import HTTPError
-        from urllib.parse import urlencode, urlsplit
+        from urllib.parse import quote, urlencode, urlsplit
         from urllib.request import Request, urlopen
+
+        from PIL import Image, PngImagePlugin
 
         origin = os.environ["LOGOS_EDITOR_TEST_HTTPS"]
         host = urlsplit(origin).hostname
@@ -305,6 +309,7 @@ class EditorHTTPContract(TestCase):
         publication_id = uuid4()
         other_drafts = [uuid4() for _ in range(21)]
         media_ids = sorted(uuid4() for _ in range(21))
+        upload_ids = []
         new_slug = f"new-{uuid4()}"
         denied_slug = f"denied-{uuid4()}"
         parent_id, category_id = uuid4(), uuid4()
@@ -327,7 +332,7 @@ class EditorHTTPContract(TestCase):
             key = rotate_editor_access_key(db, uid)
         def remove_user():
             with engine.begin() as conn:
-                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids})
+                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids + upload_ids})
                 conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
                              {"ids": [publication_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied)"),
@@ -338,7 +343,7 @@ class EditorHTTPContract(TestCase):
         self.addCleanup(remove_user)
 
         def call(method, expected, payload=None, *, source=origin, cookie=None,
-                 path="/api/editor/session", fetch_site=None):
+                 path="/api/editor/session", fetch_site=None, raw=None, extra=None, registered=True):
             headers = {}
             if source:
                 headers["Origin"] = source
@@ -346,7 +351,8 @@ class EditorHTTPContract(TestCase):
                 headers["Cookie"] = cookie
             if fetch_site:
                 headers["Sec-Fetch-Site"] = fetch_site
-            data = None
+            headers.update(extra or {})
+            data = raw
             if payload is not None:
                 data = json.dumps(payload).encode()
                 headers["Content-Type"] = "application/json"
@@ -359,7 +365,7 @@ class EditorHTTPContract(TestCase):
                 self.assertEqual(result.status, expected)
                 body = result.read()
                 self.assertNotIn(key.encode(), body)
-                if path.startswith("/api/editor/") and expected != 405:
+                if registered and path.startswith("/api/editor/") and expected != 405:
                     self.assertEqual(result.headers["Cache-Control"], "no-store")
                 return result.headers, body
 
@@ -405,7 +411,7 @@ class EditorHTTPContract(TestCase):
         call("GET", 403, path=media, cookie=given_cookie, source=None)
         call("GET", 422, path=media + "?before=invalid", cookie=given_cookie)
         call("GET", 422, path=media + "?before=one&before=two", cookie=given_cookie)
-        call("POST", 405, path=media, cookie=given_cookie)
+        call("DELETE", 405, path=media, cookie=given_cookie)
         _, empty_media = call("GET", 200, path=media, cookie=given_cookie,
                               source=None, fetch_site="same-origin")
         self.assertEqual(json.loads(empty_media), {"items": [], "next_before": None})
@@ -433,6 +439,68 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(last_page["items"][0]["id"], str(media_ids[0]))
         self.assertIs(last_page["items"][0]["is_public"], True)
         call("GET", 404, path=f"/api/public/v1/sites/logos/media/{media_ids[-1]}")
+        with BytesIO() as raw:
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("Comment", "synthetic-hidden-marker")
+            Image.new("RGBA", (6, 4), (30, 60, 90, 120)).save(raw, "PNG", pnginfo=metadata)
+            fixture_png = raw.getvalue()
+        with BytesIO() as raw:
+            orientation = Image.Exif()
+            orientation[274] = 6
+            Image.new("RGB", (6, 4), (30, 60, 90)).save(raw, "JPEG", exif=orientation)
+            fixture_jpg = raw.getvalue()
+        upload = {"Content-Type": "image/png", "X-Logos-Filename": quote("Пример.png")}
+        call("POST", 403, path=media, cookie=given_cookie, source=None, raw=fixture_png, extra=upload)
+        call("POST", 401, path=media, raw=fixture_png, extra=upload)
+        call("POST", 415, path=media, cookie=given_cookie, raw=b"<svg/>",
+             extra={**upload, "Content-Type": "image/svg+xml"})
+        call("POST", 422, path=media, cookie=given_cookie, raw=fixture_jpg, extra=upload)
+        call("POST", 422, path=media, cookie=given_cookie, raw=fixture_png,
+             extra={**upload, "X-Logos-Filename": quote("../file.png")})
+        call("POST", 413, path=media, cookie=given_cookie, raw=b"0" * (4 * 1024 * 1024 + 1), extra=upload)
+        with BytesIO() as raw:
+            Image.new("1", (4097, 1)).save(raw, "PNG")
+            call("POST", 422, path=media, cookie=given_cookie, raw=raw.getvalue(), extra=upload)
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT count(*) FROM media_assets WHERE private_image IS NOT NULL")).scalar_one(), 0)
+        variants = [("image/png", "Пример.png", fixture_png, "RGBA", (6, 4)),
+                    ("image/jpeg", "Пример.jpg", fixture_jpg, "RGB", (4, 6))]
+        for mime, name, fixture, mode, size in variants:
+            headers, created_body = call("POST", 201, path=media, cookie=given_cookie, raw=fixture,
+                                         extra={"Content-Type": mime, "X-Logos-Filename": quote(name)})
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            created = json.loads(created_body)
+            asset_uid = UUID(created["id"])
+            upload_ids.append(asset_uid)
+            self.assertEqual(set(created), set(page["items"][0]))
+            self.assertEqual((created["name"], created["mime_type"], created["is_public"]), (name, mime, False))
+            with engine.connect() as conn:
+                row = conn.execute(text("SELECT private_image, storage_key, sha256 FROM media_assets WHERE id=:uid"),
+                                   {"uid": asset_uid}).one()
+            saved_bytes = bytes(row.private_image)
+            self.assertEqual(len(saved_bytes), created["size_bytes"])
+            self.assertEqual(sha256(saved_bytes).hexdigest(), row.sha256)
+            self.assertNotIn(b"synthetic-hidden-marker", saved_bytes)
+            with Image.open(BytesIO(saved_bytes)) as image:
+                self.assertEqual((image.mode, image.size), (mode, size))
+                self.assertEqual(len(image.getexif()), 0)
+            for path in (f"/api/public/v1/sites/logos/media/{asset_uid}", f"/static/{row.storage_key}",
+                         f"/api/editor/media/{asset_uid}"):
+                call("GET", 404, path=path, registered=False)
+        _, listed = call("GET", 200, path=media, cookie=given_cookie)
+        self.assertEqual({item["id"] for item in json.loads(listed)["items"][:2]}, set(map(str, upload_ids)))
+        quota_ids = [uuid4() for _ in range(16)]
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO media_assets(id,storage_key,original_name,extension,mime_type,size_bytes,sha256,private_image)
+                VALUES(:id,:key,'Лимит.png','png','image/png',4194304,:sha,
+                       decode(repeat('00',4194304),'hex'))
+            """), [{"id": uid, "key": f"quota/{uid}", "sha": "a" * 64} for uid in quota_ids])
+        try:
+            call("POST", 409, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": quota_ids})
         history = f"{draft}/revisions"
         call("GET", 401, path=history)
         call("GET", 403, path=history, cookie=given_cookie, source="https://elsewhere.test")
@@ -623,6 +691,7 @@ class EditorHTTPContract(TestCase):
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         call("GET", 401, path=media, cookie=given_cookie)
+        call("POST", 401, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
         call("GET", 401, path=preview, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):

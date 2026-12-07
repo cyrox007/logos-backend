@@ -6,7 +6,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from anyio import fail_after
+from anyio import CapacityLimiter, WouldBlock, fail_after
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
@@ -24,7 +24,9 @@ from components.editorial_drafts import (
     DraftCategoryInvalid, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
     list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_reading_html, save_draft,
 )
-from components.editorial_media import list_editor_media
+from components.editorial_media import (
+    MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, store_editor_image,
+)
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -85,18 +87,28 @@ def _logout(token):
         revoke_editor_session(db, token)
 
 
-async def _read_json(request, limit):
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-        return None, _error(415, "Ожидается JSON")
+async def _read_body(request, limit, *, timeout=3):
     body = bytearray()
     try:
-        with fail_after(3):
+        with fail_after(timeout):
             async for chunk in request.stream():
                 if len(chunk) + len(body) > limit:
                     return None, _error(413, "Слишком большой запрос")
                 body.extend(chunk)
+        return body, None
+    except (ClientDisconnect, TimeoutError):
+        return None, _error(400, "Не удалось прочитать запрос")
+
+
+async def _read_json(request, limit):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return None, _error(415, "Ожидается JSON")
+    body, error = await _read_body(request, limit)
+    if error is not None:
+        return None, error
+    try:
         return json.loads(body), None
-    except (ValueError, RecursionError, ClientDisconnect, TimeoutError):
+    except (ValueError, RecursionError):
         return None, _error(400, "Не удалось прочитать запрос")
 
 
@@ -149,6 +161,20 @@ def _list_media(token, before):
         return result
 
 
+def _require_media_editor(token):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+
+
+def _save_media(token, raw, mime, filename):
+    image = prepare_editor_image(raw, mime, filename)
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        result = store_editor_image(db, image)
+        resolve_editor(db, token)
+        return result
+
+
 def _history(token, publication_id, *, before=None, version=None):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
@@ -174,6 +200,7 @@ def build_router(origin):
 
     router = APIRouter(prefix=_COOKIE_PATH, include_in_schema=False)
     budget = _LoginBudget()
+    upload_slots = CapacityLimiter(2)
 
     def allowed(request, *, same_origin_read=False):
         if request.url.scheme != "https" or request.url.netloc != parts.netloc:
@@ -287,6 +314,42 @@ def build_router(origin):
         except SQLAlchemyError:
             return _error(503, "Медиатека временно недоступна")
         return JSONResponse(result, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
+
+    @router.post("/media")
+    async def upload_media(request: Request):
+        if not allowed(request):
+            return _error(403, "Загрузка доступна только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        mime = request.headers.get("content-type", "").strip().lower()
+        if mime not in {"image/png", "image/jpeg"} or request.headers.get("content-encoding"):
+            return _error(415, "Допустимы только PNG и JPEG")
+        names = request.headers.getlist("x-logos-filename")
+        if len(names) != 1 or request.query_params:
+            return _error(422, "Передайте имя изображения в X-Logos-Filename")
+        try:
+            upload_slots.acquire_nowait()
+        except WouldBlock:
+            return _error(429, "Загрузка занята. Попробуйте позже", **{"Retry-After": "2"})
+        try:
+            await run_in_threadpool(_require_media_editor, token)
+            raw, error = await _read_body(request, MAX_IMAGE_BYTES, timeout=15)
+            if error is not None:
+                return error
+            result = await run_in_threadpool(_save_media, token, raw, mime, names[0])
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except MediaLibraryFull:
+            return _error(409, "Закрытая медиатека заполнена")
+        except ValueError:
+            return _error(422, "Проверьте имя, формат и размеры изображения")
+        except SQLAlchemyError:
+            return _error(503, "Медиатека временно недоступна")
+        finally:
+            upload_slots.release()
+        return JSONResponse(result, status_code=201,
+                            headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
 
     @router.post("/drafts")
     async def post_draft(request: Request):

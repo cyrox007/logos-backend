@@ -22,7 +22,7 @@ from components.auth.editor_sessions import (
 )
 from components.editorial_drafts import (
     DraftCategoryInvalid, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
-    list_editor_drafts, publish_draft, read_draft, read_draft_revision, save_draft,
+    list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_reading_html, save_draft,
 )
 from database import Database
 
@@ -215,7 +215,7 @@ def build_router(origin):
         response.delete_cookie(_COOKIE, path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
         return response
 
-    async def draft_response(request, publication_id, payload=None, *, publish=False):
+    async def draft_response(request, publication_id, payload=None, *, publish=False, preview=False):
         try:
             operation = _publish if publish else _draft
             result = await run_in_threadpool(operation, request.cookies.get(_COOKIE), publication_id, payload)
@@ -232,6 +232,9 @@ def build_router(origin):
         except SQLAlchemyError:
             return _error(503, "Черновики временно недоступны")
         value = {"publication_id": str(result.publication_id), "version": result.version}
+        if preview:
+            value.update(title=result.title, html=await run_in_threadpool(render_reading_html, result.content))
+            return JSONResponse(value, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
         if not publish:
             value.update(title=result.title, content=result.content)
         return JSONResponse(value, headers=_PRIVATE_HEADERS)
@@ -288,7 +291,10 @@ def build_router(origin):
     async def get_draft(request: Request, publication_id: str):
         if not allowed(request, same_origin_read=True):
             return _error(403, "Черновики доступны только на сайте Логоса")
-        return await draft_response(request, publication_id)
+        query = request.query_params.multi_items()
+        if query and query != [("view", "preview")]:
+            return _error(422, "Для просмотра допустим только параметр view=preview")
+        return await draft_response(request, publication_id, preview=bool(query))
 
     async def history_response(request, publication_id, version=None):
         if not allowed(request, same_origin_read=True):

@@ -1,7 +1,5 @@
 from functools import lru_cache
 from hashlib import sha256
-from html import escape
-from html.parser import HTMLParser
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import Request, Response
@@ -12,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from settings import config
 
 from components.auth.decorators import get_session
-from components.editorial_drafts import CATEGORY
+from components.editorial_drafts import CATEGORY, render_reading_html
 
 @get_session
 async def get_main_content(request: Request, db_session = None):
@@ -172,36 +170,6 @@ def get_public_publications(request: Request) -> Response:
     })
 
 
-class _PublicReadingHtml(HTMLParser):
-    """Rebuild only passive typography; attributes, links and media are not published yet."""
-
-    tags = frozenset({"p", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
-                      "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li"})
-    hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.suppressed = []
-
-    def handle_starttag(self, tag, _attrs):
-        if tag in self.hidden:
-            self.suppressed.append(tag)
-        elif not self.suppressed and (tag in self.tags or tag == "br"):
-            self.parts.append(f"<{tag}>")
-
-    def handle_endtag(self, tag):
-        if self.suppressed:
-            if tag == self.suppressed[-1]:
-                self.suppressed.pop()
-        elif tag in self.tags:
-            self.parts.append(f"</{tag}>")
-
-    def handle_data(self, data):
-        if not self.suppressed:
-            self.parts.append(escape(data))
-
-
 def get_public_publication(request: Request, slug: str) -> Response:
     if not slug or len(slug) > 255:
         return _public_json(request, {"detail": "Publication not found"}, 404)
@@ -219,8 +187,5 @@ def get_public_publication(request: Request, slug: str) -> Response:
             item = _publication_card(row, _category_payload(category) if category else None)
     except SQLAlchemyError:
         return _public_json(request, {"detail": "Publication unavailable"}, 503)
-    parser = _PublicReadingHtml()
-    parser.feed(row["content"])
-    parser.close()
-    item["content"] = "".join(parser.parts)
+    item["content"] = render_reading_html(row["content"])
     return _public_json(request, {"site": SITE, "item": item})

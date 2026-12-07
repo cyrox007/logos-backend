@@ -526,15 +526,28 @@ class EditorHTTPContract(TestCase):
              path=drafts, cookie=given_cookie)
         _, fresh_state = call("GET", 200, path=new_draft, cookie=given_cookie)
         self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": ""})
+        preview = new_draft + "?view=preview"
+        call("GET", 401, path=preview)
+        call("GET", 403, path=preview, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 422, path=preview + "&view=preview", cookie=given_cookie)
+        call("GET", 422, path=new_draft + "?view=other", cookie=given_cookie)
+        preview_headers, empty_preview = call("GET", 200, path=preview, cookie=given_cookie)
+        self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": ""})
         _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
                          [fresh["publication_id"]])
         fresh_public = f"/api/public/v1/sites/logos/publications/{new_slug}"
         call("GET", 404, path=fresh_public)
         call("POST", 422, {"expected_version": 0}, path=new_draft + "/publish", cookie=given_cookie)
+        source_markup = '<h2 class="editor-only">Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
         _, saved_new = call("PUT", 200, {"expected_version": 0, "title": "Новый материал",
-                                        "content": "Рабочий текст"}, path=new_draft, cookie=given_cookie)
+                                        "content": source_markup}, path=new_draft, cookie=given_cookie)
         self.assertEqual(json.loads(saved_new)["version"], 1)
+        _, saved_preview = call("GET", 200, path=preview, cookie=given_cookie, source=None, fetch_site="same-origin")
+        passive = json.loads(saved_preview)
+        self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал",
+                                   "html": "<h2>Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>"})
         call("GET", 404, path=fresh_public)
         with Session(engine) as db:
             row = db.execute(text("""
@@ -547,6 +560,8 @@ class EditorHTTPContract(TestCase):
         call("POST", 200, {"expected_version": 1}, path=new_draft + "/publish", cookie=given_cookie)
         _, assigned_public = call("GET", 200, path=fresh_public)
         self.assertEqual(json.loads(assigned_public)["item"]["category"], child)
+        self.assertEqual(json.loads(assigned_public)["item"]["content"], passive["html"])
+        call("GET", 404, path=preview, cookie=given_cookie)
 
         with Session(engine) as db:
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
@@ -562,6 +577,7 @@ class EditorHTTPContract(TestCase):
             """), {"id": publication_id}).scalar_one(), 22)
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
+        call("GET", 401, path=preview, cookie=given_cookie)
         self.assertIn("Max-Age=0", revoked["Set-Cookie"])
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):
             resolve_editor(db, editor.value)

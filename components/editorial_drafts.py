@@ -18,6 +18,8 @@ _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 256 * 1024
 _HISTORY_PAGE_SIZE = 20
 _DRAFT_PAGE_SIZE = 20
+_MAX_DRAFT_IMAGES = 16
+_EDITOR_IMAGE_ATTRIBUTE = 'data-logos-editor-image'
 _PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 CATEGORY = table(
     "categories", column("id", Uuid), column("slug"), column("parent_id", Uuid),
@@ -46,6 +48,14 @@ class Draft:
 
 class DraftNotFound(LookupError):
     """Материал недоступен для этой операции."""
+
+
+class PrivateDraftImages(ValueError):
+    """Закрытые изображения нельзя публиковать через текстовый маршрут."""
+
+
+class DraftImageInvalid(ValueError):
+    """Изображение не прошло проверку редакционного каталога."""
 
 
 class DraftConflict(Exception):
@@ -229,6 +239,12 @@ def save_draft(
     current = _read(session, publication_id, lock=True)
     if current.version != expected_version:
         raise DraftConflict(current.version)
+    image_ids = _draft_image_ids(content)
+    if image_ids:
+        # Медиатека использует этот модуль для редакционного курсора.
+        from components.editorial_media import available_editor_images
+        if available_editor_images(session, image_ids) != image_ids:
+            raise DraftImageInvalid("Доступно только загруженное закрытое изображение PNG или JPEG")
     if (current.title, current.content) == (title, content):
         return current
     if current.version == _MAX_VERSION:
@@ -256,6 +272,9 @@ def publish_draft(
     if not current.title.strip() or not current.content.strip():
         raise ValueError("Для публикации нужны название и текст")
 
+    if _draft_image_ids(current.content):
+        raise PrivateDraftImages("Уберите закрытые изображения. Их публикация пока недоступна.")
+
     # Повторно проверяем текущий допуск после возможного ожидания блокировки.
     resolve_editor(session, editor_token)
     session.execute(update(_PUBLICATIONS).where(_PUBLICATIONS.c.id == publication_id).values(
@@ -273,14 +292,40 @@ class _ReadingHtml(HTMLParser):
                       "table", "thead", "tbody", "tr", "th", "td"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
-    def __init__(self):
+    def __init__(self, *, collect_images=False, available_images=frozenset()):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.suppressed = []
+        self.collect_images = collect_images
+        self.available_images = available_images
+        self.image_ids = set()
+        self.image_count = 0
+
+    def _editor_image(self, attrs):
+        ids = [value for key, value in attrs if key == _EDITOR_IMAGE_ATTRIBUTE]
+        if not ids:
+            return
+        alt = [value for key, value in attrs if key == "alt"]
+        try:
+            if len(ids) != 1 or len(alt) != 1 or not isinstance(ids[0], str) or not isinstance(alt[0], str):
+                raise ValueError
+            uid = UUID(ids[0])
+            if str(uid) != ids[0] or len(alt[0]) > 300 or "\0" in alt[0]:
+                raise ValueError
+        except ValueError:
+            raise DraftImageInvalid("Проверьте ссылку и альтернативный текст закрытого изображения") from None
+        self.image_count += 1
+        if self.image_count > _MAX_DRAFT_IMAGES:
+            raise DraftImageInvalid("В черновик можно вставить до 16 изображений")
+        self.image_ids.add(uid)
+        if uid in self.available_images:
+            self.parts.append(f'<img src="/api/editor/media/{uid}/preview" alt="{escape(alt[0], quote=True)}" loading="lazy">')
 
     def handle_starttag(self, tag, attrs):
         if tag in self.hidden:
             self.suppressed.append(tag)
+        elif not self.suppressed and tag == "img" and self.collect_images:
+            self._editor_image(attrs)
         elif not self.suppressed and (tag in self.tags or tag == "br"):
             if tag == "ol" and ("data-logos-block", "flow") in attrs:
                 self.parts.append('<ol data-logos-block="flow" role="list">')
@@ -303,9 +348,27 @@ class _ReadingHtml(HTMLParser):
             self.parts.append(escape(data))
 
 
-def render_reading_html(content: str) -> str:
-    """Единая пассивная разметка предпросмотра и публичного материала."""
-    parser = _ReadingHtml()
+def _parse_reading_html(content: str, **options) -> _ReadingHtml:
+    parser = _ReadingHtml(**options)
     parser.feed(content)
     parser.close()
-    return "".join(parser.parts)
+    return parser
+
+
+def _draft_image_ids(content: str) -> set[UUID]:
+    return _parse_reading_html(content, collect_images=True).image_ids
+
+
+def render_draft_html(session: Session, content: str) -> str:
+    """Закрытый предпросмотр. Ссылка строится сервером, пользовательский src не используется."""
+    first = _parse_reading_html(content, collect_images=True)
+    if not first.image_ids:
+        return "".join(first.parts)
+    from components.editorial_media import available_editor_images
+    ids = available_editor_images(session, first.image_ids)
+    return "".join(_parse_reading_html(content, collect_images=True, available_images=ids).parts)
+
+
+def render_reading_html(content: str) -> str:
+    """Пассивная публичная разметка; закрытые изображения никогда не выдаются."""
+    return "".join(_parse_reading_html(content).parts)

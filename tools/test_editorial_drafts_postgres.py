@@ -311,6 +311,7 @@ class EditorHTTPContract(TestCase):
         media_ids = sorted(uuid4() for _ in range(21))
         upload_ids = []
         new_slug = f"new-{uuid4()}"
+        attachment_slug = f"attachment-{uuid4()}"
         denied_slug = f"denied-{uuid4()}"
         parent_id, category_id = uuid4(), uuid4()
         with Session(engine) as db, db.begin():
@@ -335,8 +336,8 @@ class EditorHTTPContract(TestCase):
                 conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids + upload_ids})
                 conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
                              {"ids": [publication_id, *other_drafts]})
-                conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied)"),
-                             {"new": new_slug, "denied": denied_slug})
+                conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied, :attachment)"),
+                             {"new": new_slug, "denied": denied_slug, "attachment": attachment_slug})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": category_id})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": parent_id})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
@@ -699,6 +700,53 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(json.loads(assigned_public)["item"]["category"], child)
         self.assertEqual(json.loads(assigned_public)["item"]["content"], passive["html"])
         call("GET", 404, path=preview, cookie=given_cookie)
+
+        _, attached = call("POST", 201, {**create, "slug": attachment_slug}, path=drafts, cookie=given_cookie)
+        attached_uid = json.loads(attached)["publication_id"]
+        with_media = f"{drafts}/{attached_uid}"
+        with_media_preview = with_media + "?view=preview"
+        with_media_public = f"/api/public/v1/sites/logos/publications/{attachment_slug}"
+        attach_publish = with_media + "/publish"
+        saved_id = upload_ids[0]
+        marker = f'<img data-logos-editor-image="{saved_id}" alt="Файл &quot;А&quot; &amp; Б" src="/ignored.png">'
+        linked = {"expected_version": 0, "title": "С картинкой", "content": "<p>Текст</p>" + marker}
+        for invalid in (
+            marker.replace(str(saved_id), str(media_ids[0])),
+            marker.replace(str(saved_id), str(media_ids[-1])),
+            marker.replace(str(saved_id), str(uuid4())),
+            marker.replace(str(saved_id), "not-a-uuid"),
+            f'<img data-logos-editor-image="{saved_id}">',
+            marker * 17,
+        ):
+            call("PUT", 422, {**linked, "content": invalid}, path=with_media, cookie=given_cookie)
+        call("PUT", 403, linked, path=with_media, cookie=given_cookie, source="https://elsewhere.test")
+        call("PUT", 401, linked, path=with_media)
+        _, linked_response = call("PUT", 200, linked, path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(linked_response)["version"], 1)
+        call("PUT", 409, linked, path=with_media, cookie=given_cookie)
+        call("GET", 401, path=with_media_preview)
+        preview_headers, private_html = call("GET", 200, path=with_media_preview, cookie=given_cookie,
+                                             source=None, fetch_site="same-origin")
+        self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(json.loads(private_html)["html"], '<p>Текст</p>' +
+                         f'<img src="/api/editor/media/{saved_id}/preview" alt="Файл &quot;А&quot; &amp; Б" loading="lazy">')
+        call("GET", 200, path=f"{media}/{saved_id}/preview", cookie=given_cookie,
+             source=None, fetch_site="same-origin")
+        _, block_pub = call("POST", 422, {"expected_version": 1},
+                            path=attach_publish, cookie=given_cookie)
+        self.assertIn("публикация пока недоступна".encode(), json.dumps(json.loads(block_pub),ensure_ascii=False).encode())
+        call("GET", 404, path=with_media_public)
+        _, revision = call("GET", 200, path=with_media + "/revisions/1", cookie=given_cookie)
+        self.assertIn(marker, json.loads(revision)["content"])
+        _, removed = call("PUT", 200, {**linked, "expected_version": 1, "content": "<p>Текст</p>"},
+                          path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(removed)["version"], 2)
+        _, empty_image = call("GET", 200, path=with_media_preview, cookie=given_cookie)
+        self.assertEqual(json.loads(empty_image)["html"], "<p>Текст</p>")
+        call("POST", 200, {"expected_version": 2}, path=attach_publish, cookie=given_cookie)
+        _, visible = call("GET", 200, path=with_media_public)
+        self.assertEqual(json.loads(visible)["item"]["content"], "<p>Текст</p>")
+        call("GET", 404, path=f"/api/public/v1/sites/logos/media/{saved_id}")
 
         with Session(engine) as db:
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),

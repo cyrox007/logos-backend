@@ -54,14 +54,24 @@ def list_editor_media(session, *, before):
     return {"items": items, "next_before": next_before}
 
 
+def _previewable():
+    m = _MEDIA.c
+    return (m.is_public.is_(False), m.private_image.is_not(None),
+            m.mime_type.in_(tuple(_FORMATS)), m.size_bytes.between(1, MAX_IMAGE_BYTES))
+
+
+def available_editor_images(session, asset_ids):
+    """Проверяет только ID в общем закрытом каталоге редакторов, без чтения байтов."""
+    if not asset_ids:
+        return set()
+    return set(session.scalars(select(_MEDIA.c.id).where(_MEDIA.c.id.in_(asset_ids), *_previewable())))
+
+
 def read_editor_image(session, asset_id):
     """Только заново сохранённые приватные байты, без перехода к storage_key."""
     m = _MEDIA.c
     return session.execute(
-        select(m.mime_type, m.private_image).where(
-            m.id == asset_id, m.is_public.is_(False), m.private_image.is_not(None),
-            m.mime_type.in_(tuple(_FORMATS)), m.size_bytes.between(1, MAX_IMAGE_BYTES),
-        )
+        select(m.mime_type, m.private_image).where(m.id == asset_id, *_previewable())
     ).one_or_none()
 
 

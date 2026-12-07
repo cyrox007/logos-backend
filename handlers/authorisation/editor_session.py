@@ -21,8 +21,9 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    DraftCategoryInvalid, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, list_draft_revisions,
-    list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_reading_html, save_draft,
+    DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
+    PublicationSlugTaken, create_draft, list_draft_revisions,
+    list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
 )
 from components.editorial_media import (
     MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, read_editor_image, store_editor_image,
@@ -119,12 +120,13 @@ def _publication_id(value):
         raise DraftNotFound("Черновик не найден") from None
 
 
-def _draft(token, publication_id, payload=None):
+def _draft(token, publication_id, payload=None, *, preview=False):
     with Database.connect_database(editor=True) as db, db.begin():
         editor_uid = resolve_editor(db, token)
         uid = _publication_id(publication_id)
         if payload is None:
-            return read_draft(db, uid)
+            current = read_draft(db, uid)
+            return (current, render_draft_html(db, current.content)) if preview else current
         result = save_draft(db, uid, editor_uid=editor_uid, **payload)
         # Операция могла ждать освобождения строки; при отзыве откатываем запись.
         resolve_editor(db, token)
@@ -267,8 +269,13 @@ def build_router(origin):
 
     async def draft_response(request, publication_id, payload=None, *, publish=False, preview=False):
         try:
-            operation = _publish if publish else _draft
-            result = await run_in_threadpool(operation, request.cookies.get(_COOKIE), publication_id, payload)
+            token = request.cookies.get(_COOKIE)
+            if publish:
+                result = await run_in_threadpool(_publish, token, publication_id, payload)
+            elif preview:
+                result, html = await run_in_threadpool(_draft, token, publication_id, preview=True)
+            else:
+                result = await run_in_threadpool(_draft, token, publication_id, payload)
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except DraftNotFound:
@@ -276,6 +283,8 @@ def build_router(origin):
         except DraftConflict as exc:
             return JSONResponse({"detail": str(exc), "current_version": exc.current_version},
                                 status_code=409, headers=_PRIVATE_HEADERS)
+        except (DraftImageInvalid, PrivateDraftImages) as error:
+            return _error(422, str(error))
         except ValueError:
             return _error(422, "Проверьте версию, название и текст" if publish
                           else "Проверьте версию, название и размер текста")
@@ -283,7 +292,7 @@ def build_router(origin):
             return _error(503, "Черновики временно недоступны")
         value = {"publication_id": str(result.publication_id), "version": result.version}
         if preview:
-            value.update(title=result.title, html=await run_in_threadpool(render_reading_html, result.content))
+            value.update(title=result.title, html=html)
             return JSONResponse(value, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
         if not publish:
             value.update(title=result.title, content=result.content)

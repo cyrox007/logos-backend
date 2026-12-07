@@ -260,7 +260,7 @@ class EditorHTTPContract(TestCase):
         from http.cookies import SimpleCookie
         from pathlib import Path
         from urllib.error import HTTPError
-        from urllib.parse import urlsplit
+        from urllib.parse import urlencode, urlsplit
         from urllib.request import Request, urlopen
 
         origin = os.environ["LOGOS_EDITOR_TEST_HTTPS"]
@@ -273,6 +273,7 @@ class EditorHTTPContract(TestCase):
         self.addCleanup(engine.dispose)
         uid = uuid4()
         publication_id = uuid4()
+        other_drafts = [uuid4() for _ in range(21)]
         with Session(engine) as db, db.begin():
             db.execute(text("""
                 INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
@@ -288,7 +289,8 @@ class EditorHTTPContract(TestCase):
             key = rotate_editor_access_key(db, uid)
         def remove_user():
             with engine.begin() as conn:
-                conn.execute(text("DELETE FROM publications WHERE id=:id"), {"id": publication_id})
+                conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
+                             {"ids": [publication_id, *other_drafts]})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
         self.addCleanup(remove_user)
 
@@ -345,6 +347,15 @@ class EditorHTTPContract(TestCase):
         _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
         self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
                                               "title": "Черновик", "content": "Начальный текст"})
+        drafts = "/api/editor/drafts"
+        call("GET", 401, path=drafts)
+        call("GET", 403, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=drafts, cookie=given_cookie, source=None)
+        _, initial_list = call("GET", 200, path=drafts, cookie=given_cookie,
+                               source=None, fetch_site="same-origin")
+        initial_item = json.loads(initial_list)["items"][0]
+        self.assertEqual((initial_item["title"], initial_item["version"]), ("Черновик", 0))
+        self.assertEqual(set(initial_item), {"publication_id", "title", "version", "updated_at"})
         history = f"{draft}/revisions"
         call("GET", 401, path=history)
         call("GET", 403, path=history, cookie=given_cookie, source="https://elsewhere.test")
@@ -378,6 +389,30 @@ class EditorHTTPContract(TestCase):
             self.assertEqual(json.loads(saved)["version"], version)
         with Session(engine) as db:
             persisted = read_draft(db, publication_id)
+        with Session(engine) as db, db.begin():
+            db.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published,updated_at)
+                VALUES(:id,:slug,'Карточка черновика','Скрытый текст списка','article',false,
+                       '2020-01-03T00:00:00+00:00'::timestamptz)
+            """), [{"id": item, "slug": f"draft-{item}"} for item in other_drafts])
+        _, list_page = call("GET", 200, path=drafts, cookie=given_cookie)
+        first = json.loads(list_page)
+        self.assertEqual(len(first["items"]), 20)
+        newest = first["items"][0]
+        self.assertEqual((newest["publication_id"], newest["title"], newest["version"]),
+                         (str(publication_id), "Версия 22", 22))
+        self.assertNotIn("Скрытый текст списка".encode(), list_page)
+        self.assertNotIn(str(uid).encode(), list_page)
+        cursor = "?" + urlencode({"before": first["next_before"]})
+        _, next_list = call("GET", 200, path=drafts + cursor, cookie=given_cookie)
+        second = json.loads(next_list)
+        self.assertIsNone(second["next_before"])
+        self.assertEqual(len(second["items"]), 2)
+        ordered_ids = [str(publication_id)] + sorted((str(item) for item in other_drafts), reverse=True)
+        self.assertEqual([row["publication_id"] for row in first["items"] + second["items"]], ordered_ids)
+        for suffix in ["?before=", "?before=invalid", "?before=" + "a" * 81,
+                       "?before=x&before=y", "?other=1"]:
+            call("GET", 422, path=drafts + suffix, cookie=given_cookie)
         _, history_page = call("GET", 200, path=history, cookie=given_cookie)
         page = json.loads(history_page)
         self.assertEqual(page["publication_id"], str(publication_id))
@@ -419,6 +454,13 @@ class EditorHTTPContract(TestCase):
         public_item = json.loads(public_data)["item"]
         self.assertEqual((public_item["title"], public_item["content"]), (persisted.title, persisted.content))
         call("GET", 404, path=draft, cookie=given_cookie)
+        _, published_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertNotIn(str(publication_id).encode(), published_list)
+        with Session(engine) as db, db.begin():
+            self.assertEqual(db.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
+                                        {"ids": other_drafts}).rowcount, len(other_drafts))
+        _, empty_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertEqual(json.loads(empty_list), {"items": [], "next_before": None})
         call("GET", 404, path=history, cookie=given_cookie)
         call("GET", 404, path=history + "/1", cookie=given_cookie)
         with Session(engine) as db:
@@ -439,6 +481,7 @@ class EditorHTTPContract(TestCase):
         with Session(engine) as db, self.assertRaises(EditorAccessDenied):
             resolve_editor(db, editor.value)
         call("GET", 401, path=draft, cookie=given_cookie)
+        call("GET", 401, path=drafts, cookie=given_cookie)
         call("GET", 401, path=history, cookie=given_cookie)
         call("GET", 401, path=history + "/1", cookie=given_cookie)
         call("POST", 401, reviewed, path=publish, cookie=given_cookie)

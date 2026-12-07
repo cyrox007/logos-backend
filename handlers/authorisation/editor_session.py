@@ -21,7 +21,7 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    DraftConflict, DraftNotFound, list_draft_revisions, publish_draft, read_draft,
+    DraftConflict, DraftNotFound, list_draft_revisions, list_editor_drafts, publish_draft, read_draft,
     read_draft_revision, save_draft,
 )
 from database import Database
@@ -123,6 +123,14 @@ def _publish(token, publication_id, payload):
                              expected_version=payload["expected_version"], editor_token=token)
 
 
+def _list_drafts(token, before):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        result = list_editor_drafts(db, before=before)
+        resolve_editor(db, token)
+        return result
+
+
 def _history(token, publication_id, *, before=None, version=None):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
@@ -218,6 +226,26 @@ def build_router(origin):
         if not publish:
             value.update(title=result.title, content=result.content)
         return JSONResponse(value, headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts")
+    async def get_drafts(request: Request):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        if query and (len(query) != 1 or query[0][0] != "before"):
+            return _error(422, "Для списка черновиков допустим только один параметр before")
+        try:
+            result = await run_in_threadpool(_list_drafts, token, query[0][1] if query else None)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except ValueError:
+            return _error(422, "Некорректный курсор списка черновиков")
+        except (DraftNotFound, SQLAlchemyError):
+            return _error(503, "Черновики временно недоступны")
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
 
     @router.get("/drafts/{publication_id}")
     async def get_draft(request: Request, publication_id: str):

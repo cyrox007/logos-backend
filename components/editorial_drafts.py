@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import DateTime, Integer, Uuid, and_, column, func, insert, select, table, update
+from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, select, table, tuple_, update
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
@@ -12,10 +13,11 @@ from components.auth.editor_sessions import resolve_editor
 _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 256 * 1024
 _HISTORY_PAGE_SIZE = 20
+_DRAFT_PAGE_SIZE = 20
 _PUBLICATIONS = table(
     "publications", column("id", Uuid), column("is_published"),
     column("draft_version", Integer), column("title"), column("content"),
-    column("published_at"), column("updated_at"),
+    column("published_at"), column("updated_at", DateTime(timezone=True)),
 )
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
@@ -61,6 +63,47 @@ def _read(session: Session, publication_id: UUID, *, lock: bool) -> Draft:
 def read_draft(session: Session, publication_id: UUID) -> Draft:
     """Вызывающий код обязан отдельно проверить редакционные права."""
     return _read(session, publication_id, lock=False)
+
+
+def _parse_draft_cursor(value):
+    try:
+        if len(value) > 80:
+            raise ValueError
+        raw_date, raw_id = value.split("|")
+        stamp = datetime.fromisoformat(raw_date)
+        uid = UUID(raw_id)
+        if stamp.tzinfo != timezone.utc or stamp.isoformat() != raw_date or str(uid) != raw_id:
+            raise ValueError
+        return stamp, uid
+    except (ValueError, OverflowError):
+        raise ValueError("Некорректный курсор списка черновиков") from None
+
+
+def list_editor_drafts(session: Session, *, before: str | None):
+    """Только метаданные; вызывающий код обязан проверить допуск редактора."""
+    pub, rev = _PUBLICATIONS.c, _REVISIONS.c
+    title = case((pub.draft_version == 0, pub.title), else_=rev.title)
+    changed = case((pub.draft_version == 0, pub.updated_at), else_=rev.created_at)
+    q = select(pub.id, title, pub.draft_version, changed).select_from(
+        _PUBLICATIONS.outerjoin(_REVISIONS, and_(
+            rev.publication_id == pub.id, rev.version == pub.draft_version,
+        ))
+    ).where(pub.is_published.is_(False))
+    if before is not None:
+        q = q.where(tuple_(changed, pub.id) < tuple_(*_parse_draft_cursor(before)))
+    rows = session.execute(q.order_by(changed.desc(), pub.id.desc()).limit(_DRAFT_PAGE_SIZE + 1)).all()
+    if any(name is None or stamp is None for _, name, _, stamp in rows):
+        raise DraftNotFound("Текущая версия черновика недоступна")
+    items = [
+        {"publication_id": str(uid), "title": name, "version": version,
+         "updated_at": stamp.astimezone(timezone.utc).isoformat()}
+        for uid, name, version, stamp in rows[:_DRAFT_PAGE_SIZE]
+    ]
+    next_before = None
+    if len(rows) > _DRAFT_PAGE_SIZE:
+        item = items[-1]
+        next_before = item["updated_at"] + "|" + item["publication_id"]
+    return {"items": items, "next_before": next_before}
 
 
 def _draft_revisions(publication_id: UUID):

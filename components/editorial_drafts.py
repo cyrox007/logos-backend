@@ -262,6 +262,7 @@ def save_draft(
 
 def publish_draft(
     session: Session, publication_id: UUID, *, expected_version: int, editor_token: str,
+    include_images: bool = False,
 ) -> Draft:
     """Опубликовать только просмотренную версию; транзакция принадлежит вызывающему коду."""
     resolve_editor(session, editor_token)
@@ -274,11 +275,16 @@ def publish_draft(
     if not current.title.strip() or not current.content.strip():
         raise ValueError("Для публикации нужны название и текст")
 
-    if _draft_image_ids(current.content):
-        raise PrivateDraftImages("Уберите закрытые изображения. Их публикация пока недоступна.")
+    image_ids = _draft_image_ids(current.content)
+    if image_ids and include_images is not True:
+        raise PrivateDraftImages("Подтвердите публикацию иллюстраций вместе со статьёй")
 
     # Повторно проверяем текущий допуск после возможного ожидания блокировки.
     resolve_editor(session, editor_token)
+    if image_ids:
+        from components.editorial_media import snapshot_editor_images
+        snapshot_editor_images(session, publication_id, image_ids)
+        resolve_editor(session, editor_token)
     session.execute(update(_PUBLICATIONS).where(_PUBLICATIONS.c.id == publication_id).values(
         title=current.title, content=current.content, is_published=True,
         published_at=func.statement_timestamp(), updated_at=func.statement_timestamp(),
@@ -294,12 +300,13 @@ class _ReadingHtml(HTMLParser):
                       "table", "thead", "tbody", "tr", "th", "td"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
-    def __init__(self, *, collect_images=False, available_images=frozenset()):
+    def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.suppressed = []
         self.collect_images = collect_images
         self.available_images = available_images
+        self.public_images = public_images or {}
         self.image_ids = set()
         self.image_count = 0
         self.heading_ids: set[str] = set()
@@ -348,7 +355,10 @@ class _ReadingHtml(HTMLParser):
         if self.image_count > _MAX_DRAFT_IMAGES:
             raise DraftImageInvalid("В черновик можно вставить до 16 изображений")
         self.image_ids.add(uid)
-        if uid in self.available_images:
+        if uid in self.public_images:
+            src = escape(self.public_images[uid], quote=True)
+            self.parts.append(f'<img src="{src}" alt="{escape(alt[0], quote=True)}" loading="lazy">')
+        elif uid in self.available_images:
             self.parts.append(f'<img src="/api/editor/media/{uid}/preview" alt="{escape(alt[0], quote=True)}" loading="lazy">')
 
     def handle_starttag(self, tag, attrs):
@@ -417,6 +427,8 @@ def render_draft_html(session: Session, content: str) -> str:
     return "".join(_parse_reading_html(content, collect_images=True, available_images=ids).parts)
 
 
-def render_reading_html(content: str) -> str:
-    """Пассивная публичная разметка; закрытые изображения никогда не выдаются."""
-    return "".join(_parse_reading_html(content).parts)
+def render_reading_html(content: str, *, public_images=None) -> str:
+    """В читательской версии только ссылки на копии текущей статьи."""
+    return "".join(_parse_reading_html(
+        content, collect_images=bool(public_images), public_images=public_images,
+    ).parts)

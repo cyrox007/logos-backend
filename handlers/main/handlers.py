@@ -1,6 +1,6 @@
 from functools import lru_cache
 from hashlib import sha256
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
@@ -11,6 +11,7 @@ from settings import config
 
 from components.auth.decorators import get_session
 from components.editorial_drafts import CATEGORY, render_reading_html
+from components.editorial_media import PUBLIC_IMAGE
 
 @get_session
 async def get_main_content(request: Request, db_session = None):
@@ -185,7 +186,36 @@ def get_public_publication(request: Request, slug: str) -> Response:
                 category = db.execute(select(CATEGORY).where(CATEGORY.c.id == row["category_id"])
                                       ).mappings().one_or_none()
             item = _publication_card(row, _category_payload(category) if category else None)
+            public_images = {}
+            if "data-logos-editor-image" in (row["content"] or ""):
+                images = PUBLIC_IMAGE.c
+                copies = db.execute(select(images.source_asset_id, images.id)
+                                    .where(images.publication_id == row["id"])).all()
+                public_images = {source: f"/api/public/v1/sites/logos/publications/{row['id']}/images/{image_id}"
+                                 for source, image_id in copies}
     except SQLAlchemyError:
         return _public_json(request, {"detail": "Publication unavailable"}, 503)
-    item["content"] = render_reading_html(row["content"])
+    item["content"] = render_reading_html(row["content"], public_images=public_images)
     return _public_json(request, {"site": SITE, "item": item})
+
+
+def get_public_publication_image(request: Request, publication_id: UUID, image_id: UUID) -> Response:
+    images = PUBLIC_IMAGE.c
+    try:
+        with _public_db() as db:
+            row = db.execute(select(images.mime_type, images.size_bytes,
+                                    images.image_bytes if request.method == "GET" else images.id)
+                             .select_from(PUBLIC_IMAGE.join(PUBLICATION,
+                                          images.publication_id == PUBLICATION.c.id))
+                             .where(*_published_filter(), PUBLICATION.c.id == publication_id,
+                                    images.id == image_id)).one_or_none()
+    except SQLAlchemyError:
+        return _public_json(request, {"detail": "Image unavailable"}, 503)
+    if row is None:
+        return _public_json(request, {"detail": "Image not found"}, 404)
+    return Response(bytes(row.image_bytes) if request.method == "GET" else b"",
+                    media_type=row.mime_type,
+                    headers={"Cache-Control": "no-store", "Content-Length": str(row.size_bytes),
+                             "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
+                             "Cross-Origin-Resource-Policy": "same-origin",
+                             "X-Robots-Tag": "noindex, nofollow"})

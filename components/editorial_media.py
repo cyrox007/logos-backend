@@ -8,7 +8,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from PIL import Image, ImageOps, UnidentifiedImageError
-from sqlalchemy import DateTime, LargeBinary, Uuid, column, func, insert, select, table, tuple_
+from sqlalchemy import DateTime, LargeBinary, Uuid, column, func, insert, literal, select, table, tuple_
 
 from components.editorial_drafts import parse_editor_cursor
 
@@ -22,6 +22,29 @@ _MEDIA = table(
     column("created_at", DateTime(timezone=True)), column("extension"), column("storage_key"),
     column("sha256"), column("private_image", LargeBinary),
 )
+
+
+PUBLIC_IMAGE = table(
+    "publication_image_snapshots", column("id", Uuid), column("publication_id", Uuid),
+    column("source_asset_id", Uuid), column("mime_type"), column("size_bytes"),
+    column("image_bytes", LargeBinary),
+)
+
+
+def snapshot_editor_images(session, publication_id, asset_ids):
+    """Копии относятся только к текущей одноразовой публикации; без коммита."""
+    parent = PUBLIC_IMAGE.c
+    source = _MEDIA.c
+    for asset_id in sorted(asset_ids):
+        row = session.execute(insert(PUBLIC_IMAGE).from_select(
+            [parent.id, parent.publication_id, parent.source_asset_id, parent.mime_type,
+             parent.size_bytes, parent.image_bytes],
+            select(literal(uuid4(), Uuid), literal(publication_id, Uuid), source.id, source.mime_type,
+                   source.size_bytes, source.private_image).where(source.id == asset_id, *_previewable()),
+        ).returning(parent.id)).one_or_none()
+        if row is None:
+            from components.editorial_drafts import DraftImageInvalid
+            raise DraftImageInvalid("Одна из иллюстраций больше не доступна для публикации")
 
 
 class MediaLibraryFull(ValueError):

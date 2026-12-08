@@ -136,7 +136,8 @@ def _draft(token, publication_id, payload=None, *, preview=False):
 def _publish(token, publication_id, payload):
     with Database.connect_database(editor=True) as db, db.begin():
         return publish_draft(db, _publication_id(publication_id),
-                             expected_version=payload["expected_version"], editor_token=token)
+                             expected_version=payload["expected_version"], editor_token=token,
+                             include_images=payload.get("include_images", False))
 
 
 def _create_draft(token, payload):
@@ -486,8 +487,10 @@ def build_router(origin):
         payload, error = await _read_json(request, _MAX_BODY)
         if error is not None:
             return error
-        if not isinstance(payload, dict) or set(payload) != {"expected_version"}:
-            return _error(422, "Укажите только проверенную версию черновика")
+        if (not isinstance(payload, dict) or "expected_version" not in payload
+                or set(payload) - {"expected_version", "include_images"}
+                or type(payload.get("include_images", False)) is not bool):
+            return _error(422, "Укажите проверенную версию и подтвердите иллюстрации отдельно")
         return await draft_response(request, publication_id, payload, publish=True)
 
     return router

@@ -31,4 +31,9 @@ def install(app: FastAPI):
         methods=['GET', 'HEAD'],
         endpoint=handlers.get_public_publication,
     )
+    router.add_api_route(
+        '/api/public/v1/sites/logos/publications/{publication_id}/images/{image_id}',
+        methods=['GET', 'HEAD'],
+        endpoint=handlers.get_public_publication_image,
+    )
     app.include_router(router)

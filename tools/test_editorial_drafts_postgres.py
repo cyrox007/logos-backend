@@ -240,6 +240,68 @@ class DraftContract(TestCase):
                 SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
             """), {"id": self.draft_id}).scalar_one(), 2)
 
+    def test_publish_confirmed_images_together_and_keep_the_library_private(self):
+        from io import BytesIO
+        from json import loads
+        from unittest.mock import patch
+
+        from PIL import Image
+        from starlette.requests import Request
+
+        from components.editorial_drafts import PrivateDraftImages
+        from components.editorial_media import prepare_editor_image, read_editor_image, store_editor_image
+        from handlers.main import handlers
+
+        output = BytesIO()
+        Image.new("RGB", (2, 2)).save(output, format="PNG")
+        png = prepare_editor_image(output.getvalue(), "image/png", "Проверка.png")
+        with Session(self.engine) as db, db.begin():
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            token = issue_after_verified_login(db, self.user)
+            source = UUID(store_editor_image(db, png)["id"])
+            marker = f'<img data-logos-editor-image="{source}" alt="Проверка &amp; подпись">'
+            self.save(db, 0, content="<p>Снимок</p>" + marker * 2)
+
+        def remove_source():
+            with self.engine.begin() as db:
+                db.execute(text("DELETE FROM media_assets WHERE id=:uid"), {"uid": source})
+
+        self.addCleanup(remove_source)
+        request = Request({"type": "http", "method": "GET", "headers": []})
+        head = Request({"type": "http", "method": "HEAD", "headers": []})
+        with patch.object(handlers, "_public_content_engine", return_value=self.engine):
+            with Session(self.engine) as db:
+                with self.assertRaises(PrivateDraftImages):
+                    publish_draft(db, self.draft_id, expected_version=1, editor_token=token)
+                publish_draft(db, self.draft_id, expected_version=1, editor_token=token, include_images=True)
+                self.assertEqual(handlers.get_public_publication(request, str(self.draft_id)).status_code, 404)
+                db.rollback()
+            with Session(self.engine) as db, db.begin():
+                self.assertEqual(db.scalar(text("SELECT count(*) FROM publication_image_snapshots "
+                                                "WHERE publication_id=:id"), {"id": self.draft_id}), 0)
+                publish_draft(db, self.draft_id, expected_version=1, editor_token=token, include_images=True)
+            article = loads(handlers.get_public_publication(request, str(self.draft_id)).body)["item"]
+            with Session(self.engine) as db:
+                copy_id = db.scalar(text("SELECT id FROM publication_image_snapshots "
+                                         "WHERE publication_id=:id"), {"id": self.draft_id})
+                original = read_editor_image(db, source)
+                self.assertEqual(bytes(original.private_image), png[3])
+                self.assertIs(db.scalar(text("SELECT is_public FROM media_assets WHERE id=:id"), {"id": source}), False)
+            path = f"/api/public/v1/sites/logos/publications/{self.draft_id}/images/{copy_id}"
+            self.assertEqual(article["content"], "<p>Снимок</p>" +
+                             f'<img src="{path}" alt="Проверка &amp; подпись" loading="lazy">' * 2)
+            self.assertNotIn(str(source), article["content"])
+            response = handlers.get_public_publication_image(request, self.draft_id, copy_id)
+            self.assertEqual((response.status_code, response.body), (200, png[3]))
+            self.assertEqual(response.headers["content-type"], "image/png")
+            metadata = handlers.get_public_publication_image(head, self.draft_id, copy_id)
+            self.assertEqual((metadata.status_code, metadata.body), (200, b""))
+            self.assertEqual(metadata.headers["content-length"], str(len(png[3])))
+            self.assertEqual(handlers.get_public_publication_image(
+                request, self.published_id, copy_id).status_code, 404)
+            self.assertEqual(handlers.get_public_publication_image(
+                request, self.draft_id, source).status_code, 404)
+
     def test_editor_access_key_is_distinct_and_rotation_revokes_sessions(self):
         with Session(self.engine) as session, session.begin():
             with self.assertRaises(EditorAccessDenied):
@@ -746,7 +808,7 @@ class EditorHTTPContract(TestCase):
              source=None, fetch_site="same-origin")
         _, block_pub = call("POST", 422, {"expected_version": 1},
                             path=attach_publish, cookie=given_cookie)
-        self.assertIn("публикация пока недоступна".encode(), json.dumps(json.loads(block_pub),ensure_ascii=False).encode())
+        self.assertIn("Подтвердите публикацию иллюстраций".encode(), json.dumps(json.loads(block_pub),ensure_ascii=False).encode())
         call("GET", 404, path=with_media_public)
         _, revision = call("GET", 200, path=with_media + "/revisions/1", cookie=given_cookie)
         self.assertIn(marker, json.loads(revision)["content"])

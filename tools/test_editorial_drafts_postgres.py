@@ -670,6 +670,18 @@ class EditorHTTPContract(TestCase):
         call("GET", 404, path=fresh_public)
         call("POST", 422, {"expected_version": 0}, path=new_draft + "/publish", cookie=given_cookie)
         passive_prose = '<h2>Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+        navigation_source = (
+            '<h3 id="chapter" class="ignored">Глава</h3><h3 id="chapter">Повтор</h3>'
+            '<p><a href="#chapter">К главе</a> <a href="/catalog/history/second" target="_blank">Другая статья</a>'
+            ' <a href="https://elsewhere.test/">Внешняя</a> <a href="/editor">Не статья</a>'
+            ' <a href="/catalog/history/second?draft=true">С параметрами</a>'
+            ' <a href="/catalog/history/second" href="#chapter">Два адреса</a></p>'
+        )
+        navigation_reading = (
+            '<h3 id="logos-section-chapter">Глава</h3><h3>Повтор</h3>'
+            '<p><a href="#logos-section-chapter">К главе</a> <a href="/catalog/history/second">Другая статья</a>'
+            ' Внешняя Не статья С параметрами Два адреса</p>'
+        )
         flow_rows = '<li><strong>Первый</strong><p>Текст &amp; детали</p></li><li><strong>Второй</strong></li>'
         block_html = ('<table data-logos-block="table"><thead><tr><th>Этап</th></tr></thead>'
                       '<tbody><tr><td>Разбор</td></tr></tbody></table>'
@@ -677,7 +689,7 @@ class EditorHTTPContract(TestCase):
         source_markup = ('<h2 class="editor-only">Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
                          '<ol data-logos-block="flow" class="not-public">' + flow_rows + '</ol>'
                          '<ol data-logos-block="other"><li>Обычный список</li></ol>'
-                         + block_html.replace('<th>', '<th class="private-style">'))
+                         + block_html.replace('<th>', '<th class="private-style">') + navigation_source)
         _, saved_new = call("PUT", 200, {"expected_version": 0, "title": "Новый материал",
                                         "content": source_markup}, path=new_draft, cookie=given_cookie)
         self.assertEqual(json.loads(saved_new)["version"], 1)
@@ -685,7 +697,7 @@ class EditorHTTPContract(TestCase):
         passive = json.loads(saved_preview)
         self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал",
                                    "html": passive_prose + '<ol data-logos-block="flow" role="list">'
-                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html})
+                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html + navigation_reading})
         call("GET", 404, path=fresh_public)
         with Session(engine) as db:
             row = db.execute(text("""

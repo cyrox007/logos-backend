@@ -21,6 +21,8 @@ _DRAFT_PAGE_SIZE = 20
 _MAX_DRAFT_IMAGES = 16
 _EDITOR_IMAGE_ATTRIBUTE = 'data-logos-editor-image'
 _PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_READING_ANCHOR = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+_READING_ANCHOR_PREFIX = "logos-section-"
 CATEGORY = table(
     "categories", column("id", Uuid), column("slug"), column("parent_id", Uuid),
     column("title"), column("description"),
@@ -285,7 +287,7 @@ def publish_draft(
 
 
 class _ReadingHtml(HTMLParser):
-    """Rebuild only passive typography; attributes, links and media are not published yet."""
+    """Rebuild passive reading HTML and navigation strictly within Logos."""
 
     tags = frozenset({"p", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
                       "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li",
@@ -300,6 +302,34 @@ class _ReadingHtml(HTMLParser):
         self.available_images = available_images
         self.image_ids = set()
         self.image_count = 0
+        self.heading_ids: set[str] = set()
+        self.links: list[bool] = []
+        self.link_open = False
+
+    @staticmethod
+    def _single_attribute(attrs, key):
+        values = [value for name, value in attrs if name == key]
+        return values[0] if len(values) == 1 and isinstance(values[0], str) else None
+
+    @staticmethod
+    def _anchor(value):
+        if value and len(value) <= 64 and _READING_ANCHOR.fullmatch(value):
+            return _READING_ANCHOR_PREFIX + value
+        return None
+
+    @classmethod
+    def _reading_href(cls, value):
+        if not value:
+            return None
+        if value.startswith("#"):
+            target = cls._anchor(value[1:])
+            return "#" + target if target else None
+        if not value.startswith("/catalog/") or len(value) > 250:
+            return None
+        parts = value.split("/")
+        if len(parts) != 4 or any(not _PUBLICATION_SLUG.fullmatch(part) for part in parts[2:]):
+            return None
+        return value
 
     def _editor_image(self, attrs):
         ids = [value for key, value in attrs if key == _EDITOR_IMAGE_ATTRIBUTE]
@@ -326,8 +356,22 @@ class _ReadingHtml(HTMLParser):
             self.suppressed.append(tag)
         elif not self.suppressed and tag == "img" and self.collect_images:
             self._editor_image(attrs)
+        elif not self.suppressed and tag == "a":
+            href = self._reading_href(self._single_attribute(attrs, "href"))
+            open_link = href is not None and not self.link_open
+            self.links.append(open_link)
+            if open_link:
+                self.link_open = True
+                self.parts.append(f'<a href="{escape(href, quote=True)}">')
         elif not self.suppressed and (tag in self.tags or tag == "br"):
-            if tag == "ol" and ("data-logos-block", "flow") in attrs:
+            if tag in {"h2", "h3", "h4", "h5", "h6"}:
+                anchor = self._anchor(self._single_attribute(attrs, "id"))
+                if anchor is not None and anchor not in self.heading_ids:
+                    self.heading_ids.add(anchor)
+                    self.parts.append(f'<{tag} id="{anchor}">')
+                else:
+                    self.parts.append(f"<{tag}>")
+            elif tag == "ol" and ("data-logos-block", "flow") in attrs:
                 self.parts.append('<ol data-logos-block="flow" role="list">')
             elif tag == "table" and ("data-logos-block", "table") in attrs:
                 self.parts.append('<table data-logos-block="table">')
@@ -340,6 +384,10 @@ class _ReadingHtml(HTMLParser):
         if self.suppressed:
             if tag == self.suppressed[-1]:
                 self.suppressed.pop()
+        elif tag == "a":
+            if self.links and self.links.pop():
+                self.link_open = False
+                self.parts.append("</a>")
         elif tag in self.tags:
             self.parts.append(f"</{tag}>")
 

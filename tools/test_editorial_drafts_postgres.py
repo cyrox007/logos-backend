@@ -134,7 +134,7 @@ class DraftContract(TestCase):
                     read_draft(session, publication_id)
                 with self.assertRaises(DraftNotFound):
                     self.save(session, 0, publication_id=publication_id)
-            for version, title, content in [(True, "Заголовок", ""), (0, " ", ""), (0, "Тема", "ю" * 140000)]:
+            for version, title, content in [(True, "Заголовок", ""), (0, " ", ""), (0, "Тема", "ю" * (256 * 1024 + 1))]:
                 with self.assertRaises(ValueError):
                     self.save(session, version, title, content)
             self.assertEqual(read_draft(session, self.draft_id).version, 0)
@@ -790,7 +790,7 @@ class EditorHTTPContract(TestCase):
             marker.replace(str(saved_id), str(uuid4())),
             marker.replace(str(saved_id), "not-a-uuid"),
             f'<img data-logos-editor-image="{saved_id}">',
-            marker * 17,
+            marker * 49,
         ):
             call("PUT", 422, {**linked, "content": invalid}, path=with_media, cookie=given_cookie)
         call("PUT", 403, linked, path=with_media, cookie=given_cookie, source="https://elsewhere.test")
@@ -812,12 +812,39 @@ class EditorHTTPContract(TestCase):
         call("GET", 404, path=with_media_public)
         _, revision = call("GET", 200, path=with_media + "/revisions/1", cookie=given_cookie)
         self.assertIn(marker, json.loads(revision)["content"])
-        _, removed = call("PUT", 200, {**linked, "expected_version": 1, "content": "<p>Текст</p>"},
+        # Одна версия сохраняет длинный UTF-8 текст и все вставки; история
+        # восстанавливается тем же versioned PUT, что используется в редакторе.
+        prefix = "<p>Начало</p>" + marker * 48 + "<p>"
+        remaining = 512 * 1024 - len((prefix + "</p>").encode("utf-8"))
+        long_content = prefix + "я" * (remaining // 2) + "x" * (remaining % 2) + "</p>"
+        self.assertEqual(len(long_content.encode("utf-8")), 512 * 1024)
+        _, large = call("PUT", 200, {**linked, "expected_version": 1, "content": long_content},
+                        path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(large)["version"], 2)
+        _, long_preview = call("GET", 200, path=with_media_preview, cookie=given_cookie)
+        self.assertEqual(json.loads(long_preview)["html"].count(f"/api/editor/media/{saved_id}/preview"), 48)
+        for rejected in (long_content + "x", marker * 49):
+            call("PUT", 422, {**linked, "expected_version": 2, "content": rejected},
+                 path=with_media, cookie=given_cookie)
+        _, kept = call("GET", 200, path=with_media, cookie=given_cookie)
+        self.assertEqual(kept, large)
+        _, removed = call("PUT", 200, {**linked, "expected_version": 2, "content": "<p>Текст</p>"},
                           path=with_media, cookie=given_cookie)
-        self.assertEqual(json.loads(removed)["version"], 2)
+        self.assertEqual(json.loads(removed)["version"], 3)
+        _, prior = call("GET", 200, path=with_media + "/revisions/2", cookie=given_cookie)
+        prior = json.loads(prior)
+        self.assertEqual(prior["content"], long_content)
+        _, restored = call("PUT", 200, {"expected_version": 3, "title": prior["title"], "content": prior["content"]},
+                           path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(restored)["version"], 4)
+        self.assertEqual(json.loads(restored)["content"], long_content)
+        call("GET", 404, path=with_media_public)
+        _, removed_again = call("PUT", 200, {**linked, "expected_version": 4, "content": "<p>Текст</p>"},
+                                path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(removed_again)["version"], 5)
         _, empty_image = call("GET", 200, path=with_media_preview, cookie=given_cookie)
         self.assertEqual(json.loads(empty_image)["html"], "<p>Текст</p>")
-        call("POST", 200, {"expected_version": 2}, path=attach_publish, cookie=given_cookie)
+        call("POST", 200, {"expected_version": 5}, path=attach_publish, cookie=given_cookie)
         _, visible = call("GET", 200, path=with_media_public)
         self.assertEqual(json.loads(visible)["item"]["content"], "<p>Текст</p>")
         call("GET", 404, path=f"/api/public/v1/sites/logos/media/{saved_id}")

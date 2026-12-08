@@ -15,10 +15,10 @@ from sqlalchemy.orm import Session
 from components.auth.editor_sessions import resolve_editor
 
 _MAX_VERSION = 2_147_483_647
-_MAX_CONTENT_BYTES = 256 * 1024
+_MAX_CONTENT_BYTES = 512 * 1024
 _HISTORY_PAGE_SIZE = 20
 _DRAFT_PAGE_SIZE = 20
-_MAX_DRAFT_IMAGES = 16
+_MAX_DRAFT_IMAGES = 48
 _EDITOR_IMAGE_ATTRIBUTE = 'data-logos-editor-image'
 _PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _READING_ANCHOR = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
@@ -353,7 +353,7 @@ class _ReadingHtml(HTMLParser):
             raise DraftImageInvalid("Проверьте ссылку и альтернативный текст закрытого изображения") from None
         self.image_count += 1
         if self.image_count > _MAX_DRAFT_IMAGES:
-            raise DraftImageInvalid("В черновик можно вставить до 16 изображений")
+            raise DraftImageInvalid(f"В черновик можно вставить до {_MAX_DRAFT_IMAGES} изображений")
         self.image_ids.add(uid)
         if uid in self.public_images:
             src = escape(self.public_images[uid], quote=True)

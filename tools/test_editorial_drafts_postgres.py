@@ -49,6 +49,34 @@ class FlowReadingContract(TestCase):
         self.assertNotIn("data-logos-edges", render_reading_html(_GRAPH.removesuffix("</ol>")))
 
 
+
+class CitationReadingContract(TestCase):
+    def test_footnote_call_and_return_share_existing_heading_fragment_rules(self):
+        article = (
+            '<h2 id="sources">Источники</h2>'
+            '<p id="call-first">Тезис <sup><a href="#note-first">[1]</a></sup></p>'
+            '<ol><li id="note-first">Примечание <a href="#call-first">Назад</a></li></ol>'
+            '<p><a href="/catalog/articles/companion">Связанная статья</a></p>'
+        )
+        expected = article.replace('id="', 'id="logos-section-').replace('href="#', 'href="#logos-section-')
+        self.assertEqual(render_reading_html(article), expected)
+
+    def test_only_unique_valid_ids_on_allowed_targets_are_preserved(self):
+        article = (
+            '<h2 id="unique">Заголовок</h2><p id="unique">Дубль заголовка</p>'
+            '<ol><li id="note-one" id="note-two">Два атрибута</li>'
+            '<li id="note-one">Первый</li><li id="note-one">Дубль</li>'
+            '<li id="NOT-A-FRAGMENT">Некорректный</li></ol>'
+            '<strong id="outside">Другой тег</strong>'
+        )
+        self.assertEqual(
+            render_reading_html(article),
+            '<h2 id="logos-section-unique">Заголовок</h2><p>Дубль заголовка</p>'
+            '<ol><li>Два атрибута</li><li id="logos-section-note-one">Первый</li>'
+            '<li>Дубль</li><li>Некорректный</li></ol><strong>Другой тег</strong>',
+        )
+
+
 @skipUnless(_DSN, "Требуется отдельная PostgreSQL для редакторского теста")
 class DraftContract(TestCase):
     def setUp(self):

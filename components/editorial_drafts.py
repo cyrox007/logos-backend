@@ -347,7 +347,7 @@ class _ReadingHtml(HTMLParser):
         self.public_images = public_images or {}
         self.image_ids = set()
         self.image_count = 0
-        self.heading_ids: set[str] = set()
+        self.anchor_ids: set[str] = set()
         self.links: list[bool] = []
         self.link_open = False
         self.lists: list[tuple[str, _FlowList | None]] = []
@@ -362,6 +362,14 @@ class _ReadingHtml(HTMLParser):
         if value and len(value) <= 64 and _READING_ANCHOR.fullmatch(value):
             return _READING_ANCHOR_PREFIX + value
         return None
+
+    def _start_anchor_target(self, tag, attrs):
+        anchor = self._anchor(self._single_attribute(attrs, "id"))
+        if anchor is not None and anchor not in self.anchor_ids:
+            self.anchor_ids.add(anchor)
+            self.parts.append(f'<{tag} id="{anchor}">')
+        else:
+            self.parts.append(f"<{tag}>")
 
     @classmethod
     def _reading_href(cls, value):
@@ -413,13 +421,8 @@ class _ReadingHtml(HTMLParser):
                 self.link_open = True
                 self.parts.append(f'<a href="{escape(href, quote=True)}">')
         elif not self.suppressed and (tag in self.tags or tag == "br"):
-            if tag in {"h2", "h3", "h4", "h5", "h6"}:
-                anchor = self._anchor(self._single_attribute(attrs, "id"))
-                if anchor is not None and anchor not in self.heading_ids:
-                    self.heading_ids.add(anchor)
-                    self.parts.append(f'<{tag} id="{anchor}">')
-                else:
-                    self.parts.append(f"<{tag}>")
+            if tag in {"h2", "h3", "h4", "h5", "h6", "p"}:
+                self._start_anchor_target(tag, attrs)
             elif tag in {"ol", "ul"}:
                 if self.lists and (parent := self.lists[-1][1]) is not None:
                     parent.nested = True
@@ -437,7 +440,7 @@ class _ReadingHtml(HTMLParser):
             elif tag == "li":
                 if self.lists and (parent := self.lists[-1][1]) is not None:
                     parent.items += 1
-                self.parts.append("<li>")
+                self._start_anchor_target(tag, attrs)
             elif tag == "table" and ("data-logos-block", "table") in attrs:
                 self.parts.append('<table data-logos-block="table">')
             elif tag == "blockquote" and ("data-logos-block", "callout") in attrs:

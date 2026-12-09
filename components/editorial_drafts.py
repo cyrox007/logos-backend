@@ -292,6 +292,44 @@ def publish_draft(
     return current
 
 
+# Flow-graph nodes are the direct list items, numbered in topological order.
+# Edges are passive pairs such as "1:2,1:3,2:4,3:4"; old flow lists are unchanged.
+_FLOW_EDGE = re.compile(r"(1[0-2]|[1-9]):(1[0-2]|[1-9])")
+
+
+def _flow_edges(value: str | None) -> tuple[str, int] | None:
+    if not value or len(value) > 143:
+        return None
+    raw = value.split(",")
+    if len(raw) > 24:
+        return None
+    edges = []
+    for item in raw:
+        pair = _FLOW_EDGE.fullmatch(item)
+        if not pair:
+            return None
+        start, end = map(int, pair.groups())
+        if start >= end:
+            return None
+        edges.append((start, end))
+    if len(edges) != len(set(edges)):
+        return None
+    children = {end for _, end in edges}
+    last = max(children)
+    if children != set(range(2, last + 1)):
+        return None
+    return ",".join(f"{start}:{end}" for start, end in sorted(edges)), last
+
+
+@dataclass
+class _FlowList:
+    offset: int
+    edges: str
+    expected_items: int
+    items: int = 0
+    nested: bool = False
+
+
 class _ReadingHtml(HTMLParser):
     """Rebuild passive reading HTML and navigation strictly within Logos."""
 
@@ -312,6 +350,7 @@ class _ReadingHtml(HTMLParser):
         self.heading_ids: set[str] = set()
         self.links: list[bool] = []
         self.link_open = False
+        self.lists: list[tuple[str, _FlowList | None]] = []
 
     @staticmethod
     def _single_attribute(attrs, key):
@@ -381,8 +420,24 @@ class _ReadingHtml(HTMLParser):
                     self.parts.append(f'<{tag} id="{anchor}">')
                 else:
                     self.parts.append(f"<{tag}>")
-            elif tag == "ol" and ("data-logos-block", "flow") in attrs:
-                self.parts.append('<ol data-logos-block="flow" role="list">')
+            elif tag in {"ol", "ul"}:
+                if self.lists and (parent := self.lists[-1][1]) is not None:
+                    parent.nested = True
+                kind = self._single_attribute(attrs, "data-logos-block")
+                graph = None
+                if tag == "ol" and kind == "flow-graph":
+                    edges = _flow_edges(self._single_attribute(attrs, "data-logos-edges"))
+                    if edges is not None:
+                        graph = _FlowList(len(self.parts), *edges)
+                self.lists.append((tag, graph))
+                if tag == "ol" and kind == "flow":
+                    self.parts.append('<ol data-logos-block="flow" role="list">')
+                else:
+                    self.parts.append(f"<{tag}>")
+            elif tag == "li":
+                if self.lists and (parent := self.lists[-1][1]) is not None:
+                    parent.items += 1
+                self.parts.append("<li>")
             elif tag == "table" and ("data-logos-block", "table") in attrs:
                 self.parts.append('<table data-logos-block="table">')
             elif tag == "blockquote" and ("data-logos-block", "callout") in attrs:
@@ -399,6 +454,12 @@ class _ReadingHtml(HTMLParser):
                 self.link_open = False
                 self.parts.append("</a>")
         elif tag in self.tags:
+            if tag in {"ol", "ul"} and self.lists and self.lists[-1][0] == tag:
+                _, graph = self.lists.pop()
+                if graph is not None and not graph.nested and graph.items == graph.expected_items:
+                    self.parts[graph.offset] = (
+                        f'<ol data-logos-block="flow-graph" data-logos-edges="{graph.edges}" role="list">'
+                    )
             self.parts.append(f"</{tag}>")
 
     def handle_data(self, data):

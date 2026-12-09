@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from components.editorial_drafts import (
     DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, publish_draft, read_draft, save_draft,
+    render_draft_html, render_reading_html,
 )
 from components.auth.editor_sessions import (
     EditorAccessDenied, issue_after_verified_login, login_with_editor_access_key,
@@ -20,6 +21,32 @@ from components.auth.editor_sessions import (
 )
 
 _DSN = os.getenv("LOGOS_EDITOR_TEST_DSN")
+
+
+_GRAPH_ITEMS = "<li>Начало</li><li>Да</li><li>Нет</li><li>Итог</li>"
+_GRAPH = '<ol data-logos-block="flow-graph" data-logos-edges="1:2,1:3,2:4,3:4">' + _GRAPH_ITEMS + "</ol>"
+_GRAPH_READING = _GRAPH.replace('"><li>', '" role="list"><li>', 1)
+
+
+class FlowReadingContract(TestCase):
+    def test_graph_join_is_canonical_and_old_flows_remain_unchanged(self):
+        unsorted = _GRAPH.replace("1:2,1:3,2:4,3:4", "3:4,1:2,2:4,1:3")
+        old = '<ol data-logos-block="flow"><li>Первый</li><li>Второй</li></ol>'
+        old_reading = old.replace('"><li>', '" role="list"><li>', 1)
+        self.assertEqual(render_reading_html(unsorted + old + _GRAPH), _GRAPH_READING + old_reading + _GRAPH_READING)
+
+    def test_invalid_graph_metadata_falls_back_to_readable_list(self):
+        plain = "<ol>" + _GRAPH_ITEMS + "</ol>"
+        for edges in ("", "1:2,3:4", "1:2,1:3,2:4,4:2", "1:2,1:2,1:3,2:4",
+                      "1:2,1:3,1:13", "01:2,1:3,2:4", "1:2,1:3,2:4," * 12,
+                      "1:2,1:3"):
+            with self.subTest(edges=edges):
+                self.assertEqual(render_reading_html(_GRAPH.replace("1:2,1:3,2:4,3:4", edges)), plain)
+        duplicate = _GRAPH.replace(' data-logos-edges=', ' data-logos-edges="1:2" data-logos-edges=', 1)
+        self.assertEqual(render_reading_html(duplicate), plain)
+        nested = _GRAPH.replace("Итог</li>", "Итог<ul><li>Подпункт</li></ul></li>")
+        self.assertNotIn("data-logos-edges", render_reading_html(nested))
+        self.assertNotIn("data-logos-edges", render_reading_html(_GRAPH.removesuffix("</ol>")))
 
 
 @skipUnless(_DSN, "Требуется отдельная PostgreSQL для редакторского теста")
@@ -239,6 +266,25 @@ class DraftContract(TestCase):
             self.assertEqual(session.execute(text("""
                 SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
             """), {"id": self.draft_id}).scalar_one(), 2)
+
+    def test_reviewed_graph_round_trips_from_private_preview_to_public_reading(self):
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            editor_token = issue_after_verified_login(session, self.user)
+            self.assertEqual(self.save(session, 0, content=_GRAPH).version, 1)
+        with Session(self.engine) as session, session.begin():
+            saved = read_draft(session, self.draft_id)
+            self.assertEqual(saved.content, _GRAPH)
+            self.assertEqual(render_draft_html(session, saved.content), _GRAPH_READING)
+            self.assertFalse(session.execute(text(
+                "SELECT is_published FROM publications WHERE id=:id"
+            ), {"id": self.draft_id}).scalar_one())
+            publish_draft(session, self.draft_id, expected_version=1, editor_token=editor_token)
+        with Session(self.engine) as session:
+            published = session.execute(text(
+                "SELECT content FROM publications WHERE id=:id AND is_published"
+            ), {"id": self.draft_id}).scalar_one()
+            self.assertEqual(render_reading_html(published), _GRAPH_READING)
 
     def test_publish_confirmed_images_together_and_keep_the_library_private(self):
         from io import BytesIO

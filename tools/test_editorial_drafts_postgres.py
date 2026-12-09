@@ -260,7 +260,8 @@ class DraftContract(TestCase):
             token = issue_after_verified_login(db, self.user)
             source = UUID(store_editor_image(db, png)["id"])
             marker = f'<img data-logos-editor-image="{source}" alt="Проверка &amp; подпись">'
-            self.save(db, 0, content="<p>Снимок</p>" + marker * 2)
+            caption = "<figcaption><em>Рис. 1.</em> Обзор &amp; детали</figcaption>"
+            self.save(db, 0, content="<p>Снимок</p><figure>" + marker + caption + "</figure>" + marker)
 
         def remove_source():
             with self.engine.begin() as db:
@@ -288,8 +289,8 @@ class DraftContract(TestCase):
                 self.assertEqual(bytes(original.private_image), png[3])
                 self.assertIs(db.scalar(text("SELECT is_public FROM media_assets WHERE id=:id"), {"id": source}), False)
             path = f"/api/public/v1/sites/logos/publications/{self.draft_id}/images/{copy_id}"
-            self.assertEqual(article["content"], "<p>Снимок</p>" +
-                             f'<img src="{path}" alt="Проверка &amp; подпись" loading="lazy">' * 2)
+            image = f'<img src="{path}" alt="Проверка &amp; подпись" loading="lazy">'
+            self.assertEqual(article["content"], "<p>Снимок</p><figure>" + image + caption + "</figure>" + image)
             self.assertNotIn(str(source), article["content"])
             response = handlers.get_public_publication_image(request, self.draft_id, copy_id)
             self.assertEqual((response.status_code, response.body), (200, png[3]))
@@ -783,7 +784,9 @@ class EditorHTTPContract(TestCase):
         attach_publish = with_media + "/publish"
         saved_id = upload_ids[0]
         marker = f'<img data-logos-editor-image="{saved_id}" alt="Файл &quot;А&quot; &amp; Б" src="/ignored.png">'
-        linked = {"expected_version": 0, "title": "С картинкой", "content": "<p>Текст</p>" + marker}
+        caption = '<figcaption>Рис. 2. Подпись &lt;2&gt; &amp; примечание.</figcaption>'
+        figure = '<figure title="Служебное название">' + marker + caption + '</figure>'
+        linked = {"expected_version": 0, "title": "С картинкой", "content": "<p>Текст</p>" + figure}
         for invalid in (
             marker.replace(str(saved_id), str(media_ids[0])),
             marker.replace(str(saved_id), str(media_ids[-1])),
@@ -802,8 +805,9 @@ class EditorHTTPContract(TestCase):
         preview_headers, private_html = call("GET", 200, path=with_media_preview, cookie=given_cookie,
                                              source=None, fetch_site="same-origin")
         self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
-        self.assertEqual(json.loads(private_html)["html"], '<p>Текст</p>' +
-                         f'<img src="/api/editor/media/{saved_id}/preview" alt="Файл &quot;А&quot; &amp; Б" loading="lazy">')
+        self.assertEqual(json.loads(private_html)["html"], '<p>Текст</p><figure>' +
+                         f'<img src="/api/editor/media/{saved_id}/preview" alt="Файл &quot;А&quot; &amp; Б" loading="lazy">' +
+                         caption + '</figure>')
         call("GET", 200, path=f"{media}/{saved_id}/preview", cookie=given_cookie,
              source=None, fetch_site="same-origin")
         _, block_pub = call("POST", 422, {"expected_version": 1},
@@ -811,7 +815,7 @@ class EditorHTTPContract(TestCase):
         self.assertIn("Подтвердите публикацию иллюстраций".encode(), json.dumps(json.loads(block_pub),ensure_ascii=False).encode())
         call("GET", 404, path=with_media_public)
         _, revision = call("GET", 200, path=with_media + "/revisions/1", cookie=given_cookie)
-        self.assertIn(marker, json.loads(revision)["content"])
+        self.assertEqual(json.loads(revision)["content"], "<p>Текст</p>" + figure)
         # Одна версия сохраняет длинный UTF-8 текст и все вставки; история
         # восстанавливается тем же versioned PUT, что используется в редакторе.
         prefix = "<p>Начало</p>" + marker * 48 + "<p>"

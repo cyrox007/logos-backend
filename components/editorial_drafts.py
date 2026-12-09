@@ -297,7 +297,7 @@ class _ReadingHtml(HTMLParser):
 
     tags = frozenset({"p", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
                       "u", "s", "sub", "sup", "blockquote", "pre", "code", "ul", "ol", "li",
-                      "table", "thead", "tbody", "tr", "th", "td"})
+                      "table", "thead", "tbody", "tr", "th", "td", "figure", "figcaption"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
     def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None):

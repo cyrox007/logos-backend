@@ -109,7 +109,7 @@ def list_editor_drafts(session: Session, *, before: str | None):
 
 def list_editor_materials(session: Session, *, before: str | None, status: str, category_id: UUID | None = None):
     """Метаданные редакционного списка без текста материалов и персональных данных."""
-    if status not in {"all", "draft", "published"}:
+    if status not in {"all", "draft", "published", "pending"}:
         raise ValueError("Некорректный статус материала")
     return _editor_publication_list(
         session, before=before, status=status, extended=True, category_id=category_id,
@@ -137,7 +137,9 @@ def _editor_publication_list(
             case((public, CATEGORY.c.slug)),
         ]
     q = select(*fields).select_from(source)
-    if status != "all":
+    if status == "pending":
+        q = q.where(pub.is_published.is_(True), public.is_not(True))
+    elif status != "all":
         q = q.where(draft if status == "draft" else public)
     if category_id is not None:
         q = q.where(pub.category_id == category_id)

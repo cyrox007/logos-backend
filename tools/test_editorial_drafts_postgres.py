@@ -785,6 +785,11 @@ class EditorHTTPContract(TestCase):
         self.assertIn("published", {item["status"] for item in material_rows})
         future = next(item for item in material_rows if item["publication_id"] == str(future_id))
         self.assertEqual((future["status"], future["slug"], future["category_slug"]), ("pending", None, None))
+        _, pending = call("GET", 200, path=materials + "?status=pending", cookie=given_cookie)
+        self.assertEqual(json.loads(pending), {"items": [future], "next_before": None})
+        _, other_rubric = call("GET", 200, path=materials + "?" +
+                               urlencode({"status": "pending", "category_id": str(category_id)}), cookie=given_cookie)
+        self.assertEqual(json.loads(other_rubric), {"items": [], "next_before": None})
         _, live = call("GET", 200, path=materials + "?status=published", cookie=given_cookie)
         live = json.loads(live)["items"]
         self.assertEqual([item["slug"] for item in live], ["stable-fixture"])

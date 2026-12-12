@@ -23,6 +23,7 @@ _EDITOR_IMAGE_ATTRIBUTE = 'data-logos-editor-image'
 _PUBLICATION_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _READING_ANCHOR = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _READING_ANCHOR_PREFIX = "logos-section-"
+CATEGORY_LIMIT = 1000
 CATEGORY = table(
     "categories", column("id", Uuid), column("slug"), column("parent_id", Uuid),
     column("title"), column("description"),
@@ -191,27 +192,60 @@ class DraftCategoryInvalid(ValueError):
     """Категория отсутствует или передан некорректный идентификатор."""
 
 
+def _required_category(session: Session, value: str) -> UUID:
+    if not isinstance(value, str) or len(value) != 36:
+        raise DraftCategoryInvalid
+    try:
+        uid = UUID(value)
+    except ValueError:
+        raise DraftCategoryInvalid from None
+    if str(uid) != value:
+        raise DraftCategoryInvalid
+    if session.execute(select(CATEGORY.c.id).where(CATEGORY.c.id == uid)
+                       .with_for_update(read=True, key_share=True)).scalar_one_or_none() is None:
+        raise DraftCategoryInvalid
+    return uid
+
+
+class CategorySlugTaken(Exception):
+    """Рубрика с таким адресом уже существует."""
+
+
+class CategoryLimitReached(Exception):
+    """Новая рубрика превысит предел публичного каталога."""
+
+
+def create_editor_category(session: Session, *, slug: str, title: str, parent_id: str | None = None):
+    """Создать рубрику каталога; допуск и транзакция принадлежат вызывающему коду."""
+    if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
+        raise ValueError("Некорректный адрес рубрики")
+    if not isinstance(title, str):
+        raise ValueError("Некорректное название рубрики")
+    title = title.strip()
+    if not title or len(title) > 50 or "\0" in title:
+        raise ValueError("Некорректное название рубрики")
+    title.encode("utf-8")
+    parent = _required_category(session, parent_id) if parent_id is not None else None
+
+    # Параллельные создания не должны превысить предел публичного чтения.
+    session.execute(select(func.pg_advisory_xact_lock(761005, 2)))
+    if session.execute(select(func.count()).select_from(CATEGORY)).scalar_one() >= CATEGORY_LIMIT:
+        raise CategoryLimitReached
+    uid = session.execute(pg_insert(CATEGORY).values(
+        id=uuid4(), slug=slug, title=title, parent_id=parent,
+    ).on_conflict_do_nothing(index_elements=[CATEGORY.c.slug]).returning(CATEGORY.c.id)).scalar_one_or_none()
+    if uid is None:
+        raise CategorySlugTaken
+    return {"id": str(uid), "slug": slug, "title": title, "parent_id": str(parent) if parent else None}
+
+
 def create_draft(session: Session, *, slug: str, title: str, category_id: str | None = None) -> Draft:
     """Создать пустой материал; допуск и транзакция принадлежат вызывающему коду."""
     title = _draft_title(title)
     if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
         raise ValueError("Некорректный адрес материала")
 
-    category = None
-    if category_id is not None:
-        if not isinstance(category_id, str) or len(category_id) != 36:
-            raise DraftCategoryInvalid
-        try:
-            category = UUID(category_id)
-        except ValueError:
-            raise DraftCategoryInvalid from None
-        if str(category) != category_id:
-            raise DraftCategoryInvalid
-        # До INSERT защищаем существующую ссылку от удаления в другой транзакции.
-        found = session.execute(select(CATEGORY.c.id).where(CATEGORY.c.id == category)
-                                .with_for_update(read=True, key_share=True)).scalar_one_or_none()
-        if found is None:
-            raise DraftCategoryInvalid
+    category = _required_category(session, category_id) if category_id is not None else None
 
     pub = _PUBLICATIONS.c
     result = session.execute(pg_insert(_PUBLICATIONS).values(

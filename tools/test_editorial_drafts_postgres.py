@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from threading import Barrier
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, text
@@ -12,7 +13,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from components.editorial_drafts import (
-    DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, publish_draft, read_draft, save_draft,
+    CategoryLimitReached, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, create_editor_category,
+    publish_draft, read_draft, save_draft,
     render_draft_html, render_reading_html,
 )
 from components.auth.editor_sessions import (
@@ -181,6 +183,32 @@ class DraftContract(TestCase):
                                              {"slug": slug}).scalar_one(), 1)
             self.assertIsNone(session.execute(text("SELECT category_id FROM publications WHERE slug=:slug"),
                                               {"slug": slug}).scalar_one())
+
+    def test_two_categories_cannot_exceed_public_catalog_limit(self):
+        slugs = [f"limit-{uuid4()}", f"limit-{uuid4()}"]
+        with self.engine.connect() as conn:
+            limit = conn.execute(text("SELECT count(*) FROM categories")).scalar_one() + 1
+
+        def cleanup_categories():
+            with self.engine.begin() as conn:
+                conn.execute(text("DELETE FROM categories WHERE slug = ANY(:slugs)"), {"slugs": slugs})
+
+        self.addCleanup(cleanup_categories)
+        start = Barrier(2)
+
+        def create(slug):
+            start.wait(timeout=5)
+            try:
+                with Session(self.engine) as db, db.begin():
+                    create_editor_category(db, slug=slug, title="Проверка лимита")
+                return "created"
+            except CategoryLimitReached:
+                return "limit"
+
+        with patch("components.editorial_drafts.CATEGORY_LIMIT", limit), ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(create, slugs), ["created", "limit"])
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT count(*) FROM categories")).scalar_one(), limit)
 
     def test_published_missing_and_invalid_rejected(self):
         with Session(self.engine) as session, session.begin():
@@ -451,6 +479,7 @@ class EditorHTTPContract(TestCase):
         attachment_slug = f"attachment-{uuid4()}"
         denied_slug = f"denied-{uuid4()}"
         parent_id, category_id = uuid4(), uuid4()
+        created_category_slug = f"editor-category-{uuid4()}"
         with Session(engine) as db, db.begin():
             db.execute(text("INSERT INTO categories(id,slug,title) VALUES(:id,:slug,'Раздел')"),
                        {"id": parent_id, "slug": f"parent-{parent_id}"})
@@ -475,6 +504,7 @@ class EditorHTTPContract(TestCase):
                              {"ids": [publication_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied, :attachment)"),
                              {"new": new_slug, "denied": denied_slug, "attachment": attachment_slug})
+                conn.execute(text("DELETE FROM categories WHERE slug=:slug"), {"slug": created_category_slug})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": category_id})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": parent_id})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
@@ -534,6 +564,25 @@ class EditorHTTPContract(TestCase):
         _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
         self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
                                               "title": "Черновик", "content": "Начальный текст"})
+        category_path = "/api/editor/categories"
+        category_payload = {"slug": created_category_slug, "title": "  Новая рубрика  ", "parent_id": str(parent_id)}
+        call("POST", 401, category_payload, path=category_path)
+        call("POST", 403, category_payload, path=category_path, cookie=given_cookie, source="https://elsewhere.test")
+        call("POST", 403, category_payload, path=category_path, cookie=given_cookie, source=None)
+        for override in ({"title": " "}, {"title": "я" * 51}, {"slug": "bad/slug"},
+                         {"parent_id": str(uuid4())}, {"parent_id": True}, {"extra": "не поле"}):
+            call("POST", 422, category_payload | override, path=category_path, cookie=given_cookie)
+        _, created_category = call("POST", 201, category_payload, path=category_path, cookie=given_cookie)
+        created_category = json.loads(created_category)
+        UUID(created_category["id"])
+        self.assertEqual(created_category, {"id": created_category["id"], "slug": created_category_slug,
+                                            "title": "Новая рубрика", "parent_id": str(parent_id)})
+        call("POST", 409, category_payload | {"title": "Не перезаписывать"}, path=category_path, cookie=given_cookie)
+        _, public_category_rows = call("GET", 200, path="/api/public/v1/sites/logos/categories")
+        public_category = next(row for row in json.loads(public_category_rows)["items"]
+                               if row["slug"] == created_category_slug)
+        self.assertEqual({key: public_category[key] for key in created_category}, created_category)
+        call("DELETE", 405, path=category_path, cookie=given_cookie)
         drafts = "/api/editor/drafts"
         call("GET", 401, path=drafts)
         call("GET", 403, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
@@ -941,6 +990,7 @@ class EditorHTTPContract(TestCase):
             """), {"id": publication_id}).scalar_one(), 22)
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
+        call("POST", 401, category_payload, path=category_path, cookie=given_cookie)
         call("GET", 401, path=media, cookie=given_cookie)
         call("POST", 401, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
         call("GET", 401, path=media_probe, cookie=given_cookie)

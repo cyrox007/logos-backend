@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from settings import config
 
 from components.auth.decorators import get_session
-from components.editorial_drafts import CATEGORY, render_reading_html
+from components.editorial_drafts import CATEGORY, CATEGORY_LIMIT, render_reading_html
 from components.editorial_media import PUBLIC_IMAGE
 
 @get_session
@@ -26,7 +26,6 @@ async def get_main_content(request: Request, db_session = None):
 
 PUBLIC_CONTRACT = "jsint-public-v1"
 LOGOS_SITE_ID = str(uuid5(NAMESPACE_URL, "urn:logos:public-site"))
-CATEGORY_LIMIT = 1000
 SITE = {"key": "logos", "name": "Логос"}
 PUBLICATION = table("publications", *(column(key) for key in
     ("id", "slug", "title", "source_type", "category_id", "published_at",

@@ -21,8 +21,8 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
-    PublicationSlugTaken, create_draft, list_draft_revisions,
+    CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
+    PublicationSlugTaken, create_draft, create_editor_category, list_draft_revisions,
     list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
 )
 from components.editorial_media import (
@@ -144,6 +144,14 @@ def _create_draft(token, payload):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
         result = create_draft(db, **payload)
+        resolve_editor(db, token)
+        return result
+
+
+def _create_category(token, payload):
+    with Database.connect_database(editor=True) as db, db.begin():
+        resolve_editor(db, token)
+        result = create_editor_category(db, **payload)
         resolve_editor(db, token)
         return result
 
@@ -397,6 +405,35 @@ def build_router(origin):
             upload_slots.release()
         return JSONResponse(result, status_code=201,
                             headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
+
+    @router.post("/categories")
+    async def post_category(request: Request):
+        if not allowed(request):
+            return _error(403, "Рубрики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, _MAX_CREATE_DRAFT_BODY)
+        if error is not None:
+            return error
+        required = {"slug", "title"}
+        if not isinstance(payload, dict) or not (required <= payload.keys() <= required | {"parent_id"}):
+            return _error(422, "Укажите название, адрес и при необходимости родительскую рубрику")
+        try:
+            result = await run_in_threadpool(_create_category, token, payload)
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except CategorySlugTaken:
+            return _error(409, "Этот адрес рубрики уже занят")
+        except CategoryLimitReached:
+            return _error(409, "Достигнут предел числа рубрик")
+        except DraftCategoryInvalid:
+            return _error(422, "Выберите существующую родительскую рубрику")
+        except ValueError:
+            return _error(422, "Проверьте название и адрес рубрики")
+        except SQLAlchemyError:
+            return _error(503, "Не удалось создать рубрику")
+        return JSONResponse(result, status_code=201, headers=_PRIVATE_HEADERS)
 
     @router.post("/drafts")
     async def post_draft(request: Request):

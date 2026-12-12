@@ -473,6 +473,7 @@ class EditorHTTPContract(TestCase):
         uid = uuid4()
         publication_id = uuid4()
         other_drafts = [uuid4() for _ in range(21)]
+        future_id = uuid4()
         media_ids = sorted(uuid4() for _ in range(21))
         upload_ids = []
         new_slug = f"new-{uuid4()}"
@@ -501,7 +502,7 @@ class EditorHTTPContract(TestCase):
             with engine.begin() as conn:
                 conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids + upload_ids})
                 conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
-                             {"ids": [publication_id, *other_drafts]})
+                             {"ids": [publication_id, future_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied, :attachment)"),
                              {"new": new_slug, "denied": denied_slug, "attachment": attachment_slug})
                 conn.execute(text("DELETE FROM categories WHERE slug=:slug"), {"slug": created_category_slug})
@@ -769,6 +770,34 @@ class EditorHTTPContract(TestCase):
         for suffix in ["?before=", "?before=invalid", "?before=" + "a" * 81,
                        "?before=x&before=y", "?other=1"]:
             call("GET", 422, path=drafts + suffix, cookie=given_cookie)
+        materials = "/api/editor/materials"
+        call("GET", 401, path=materials)
+        call("GET", 403, path=materials, cookie=given_cookie, source="https://elsewhere.test")
+        for suffix in ("?status=unknown", "?status=all&status=draft", "?before=invalid", "?other=1"):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published,published_at)
+                VALUES(:id,:slug,'Будущий материал','Не выдавать текст','article',true,now()+interval '1 day')
+            """), {"id": future_id, "slug": f"future-{future_id}"})
+        _, material_rows = call("GET", 200, path=materials, cookie=given_cookie)
+        material_rows = json.loads(material_rows)["items"]
+        self.assertIn("published", {item["status"] for item in material_rows})
+        future = next(item for item in material_rows if item["publication_id"] == str(future_id))
+        self.assertEqual((future["status"], future["slug"], future["category_slug"]), ("pending", None, None))
+        _, live = call("GET", 200, path=materials + "?status=published", cookie=given_cookie)
+        live = json.loads(live)["items"]
+        self.assertEqual([item["slug"] for item in live], ["stable-fixture"])
+        self.assertTrue(all(item["status"] == "published" for item in live))
+        _, material_first = call("GET", 200, path=materials + "?status=draft", cookie=given_cookie)
+        first_drafts = json.loads(material_first)
+        query = urlencode({"before": first_drafts["next_before"], "status": "draft"})
+        _, material_second = call("GET", 200, path=materials + "?" + query, cookie=given_cookie)
+        material_drafts = first_drafts["items"] + json.loads(material_second)["items"]
+        self.assertEqual([row["publication_id"] for row in material_drafts], ordered_ids)
+        for row in material_drafts:
+            self.assertEqual(set(row), {"publication_id", "title", "version", "updated_at", "status", "slug", "category_slug"})
+            self.assertEqual((row["status"], row["slug"], row["category_slug"]), ("draft", None, None))
         _, history_page = call("GET", 200, path=history, cookie=given_cookie)
         page = json.loads(history_page)
         self.assertEqual(page["publication_id"], str(publication_id))

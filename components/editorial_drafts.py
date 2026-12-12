@@ -103,25 +103,52 @@ def parse_editor_cursor(value):
 
 
 def list_editor_drafts(session: Session, *, before: str | None):
-    """Только метаданные; вызывающий код обязан проверить допуск редактора."""
+    """Формат существующего списка черновиков сохраняется."""
+    return _editor_publication_list(session, before=before, status="draft", extended=False)
+
+
+def list_editor_materials(session: Session, *, before: str | None, status: str):
+    """Метаданные редакционного списка без текста материалов и персональных данных."""
+    if status not in {"all", "draft", "published"}:
+        raise ValueError("Некорректный статус материала")
+    return _editor_publication_list(session, before=before, status=status, extended=True)
+
+
+def _editor_publication_list(session: Session, *, before: str | None, status: str, extended: bool):
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
-    title = case((pub.draft_version == 0, pub.title), else_=rev.title)
-    changed = case((pub.draft_version == 0, pub.updated_at), else_=rev.created_at)
-    q = select(pub.id, title, pub.draft_version, changed).select_from(
-        _PUBLICATIONS.outerjoin(_REVISIONS, and_(
-            rev.publication_id == pub.id, rev.version == pub.draft_version,
-        ))
-    ).where(pub.is_published.is_(False))
+    draft = pub.is_published.is_(False)
+    public = and_(pub.is_published.is_(True), pub.published_at <= func.now())
+    history = and_(draft, pub.draft_version > 0)
+    title = case((history, rev.title), else_=pub.title)
+    changed = case((history, rev.created_at), else_=pub.updated_at)
+    source = _PUBLICATIONS.outerjoin(_REVISIONS, and_(
+        history, rev.publication_id == pub.id, rev.version == pub.draft_version,
+    ))
+    fields = [pub.id, title, pub.draft_version, changed]
+    if extended:
+        source = source.outerjoin(CATEGORY, CATEGORY.c.id == pub.category_id)
+        fields += [
+            case((draft, "draft"), (public, "published"), else_="pending"),
+            case((public, pub.slug)),
+            case((public, CATEGORY.c.slug)),
+        ]
+    q = select(*fields).select_from(source)
+    if status != "all":
+        q = q.where(draft if status == "draft" else public)
     if before is not None:
         q = q.where(tuple_(changed, pub.id) < tuple_(*parse_editor_cursor(before)))
     rows = session.execute(q.order_by(changed.desc(), pub.id.desc()).limit(_DRAFT_PAGE_SIZE + 1)).all()
-    if any(name is None or stamp is None for _, name, _, stamp in rows):
-        raise DraftNotFound("Текущая версия черновика недоступна")
-    items = [
-        {"publication_id": str(uid), "title": name, "version": version,
-         "updated_at": stamp.astimezone(timezone.utc).isoformat()}
-        for uid, name, version, stamp in rows[:_DRAFT_PAGE_SIZE]
-    ]
+    items = []
+    for row in rows[:_DRAFT_PAGE_SIZE]:
+        uid, name, version, stamp, *metadata = row
+        if name is None or stamp is None:
+            raise DraftNotFound("Текущая версия материала недоступна")
+        item = {"publication_id": str(uid), "title": name, "version": version,
+                "updated_at": stamp.astimezone(timezone.utc).isoformat()}
+        if extended:
+            state, slug, category_slug = metadata
+            item.update(status=state, slug=slug, category_slug=category_slug)
+        items.append(item)
     next_before = None
     if len(rows) > _DRAFT_PAGE_SIZE:
         item = items[-1]

@@ -23,7 +23,7 @@ from components.auth.editor_sessions import (
 from components.editorial_drafts import (
     CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
     PublicationSlugTaken, create_draft, create_editor_category, list_draft_revisions,
-    list_editor_drafts, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
+    list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
 )
 from components.editorial_media import (
     MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, read_editor_image, store_editor_image,
@@ -156,10 +156,11 @@ def _create_category(token, payload):
         return result
 
 
-def _list_drafts(token, before):
+def _list_drafts(token, before, status=None):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
-        result = list_editor_drafts(db, before=before)
+        result = (list_editor_drafts(db, before=before) if status is None
+                  else list_editor_materials(db, before=before, status=status))
         resolve_editor(db, token)
         return result
 
@@ -325,6 +326,29 @@ def build_router(origin):
             return _error(422, "Некорректный курсор списка черновиков")
         except (DraftNotFound, SQLAlchemyError):
             return _error(503, "Черновики временно недоступны")
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.get("/materials")
+    async def get_materials(request: Request):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Материалы доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        params = dict(query)
+        if len(params) != len(query) or params.keys() - {"before", "status"}:
+            return _error(422, "Для списка материалов допустимы только status и before")
+        try:
+            result = await run_in_threadpool(
+                _list_drafts, token, params.get("before"), params.get("status", "all"),
+            )
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except ValueError:
+            return _error(422, "Проверьте статус или курсор списка материалов")
+        except (DraftNotFound, SQLAlchemyError):
+            return _error(503, "Список материалов временно недоступен")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
 
     @router.get("/media")

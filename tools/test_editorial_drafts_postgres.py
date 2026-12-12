@@ -798,6 +798,26 @@ class EditorHTTPContract(TestCase):
         for row in material_drafts:
             self.assertEqual(set(row), {"publication_id", "title", "version", "updated_at", "status", "slug", "category_slug"})
             self.assertEqual((row["status"], row["slug"], row["category_slug"]), ("draft", None, None))
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE publications SET category_id=:category WHERE id = ANY(:ids)"),
+                         {"category": category_id, "ids": other_drafts})
+        scope = {"status": "draft", "category_id": str(category_id)}
+        _, scoped = call("GET", 200, path=materials + "?" + urlencode(scope), cookie=given_cookie)
+        scoped = json.loads(scoped)
+        self.assertEqual(len(scoped["items"]), 20)
+        self.assertIsNotNone(scoped["next_before"])
+        _, remaining = call("GET", 200, path=materials + "?" +
+                            urlencode({**scope, "before": scoped["next_before"]}), cookie=given_cookie)
+        remaining = json.loads(remaining)
+        self.assertIsNone(remaining["next_before"])
+        self.assertEqual([row["publication_id"] for row in scoped["items"] + remaining["items"]],
+                         sorted((str(item) for item in other_drafts), reverse=True))
+        _, parent_only = call("GET", 200, path=materials + "?" +
+                              urlencode({**scope, "category_id": str(parent_id)}), cookie=given_cookie)
+        self.assertEqual(json.loads(parent_only), {"items": [], "next_before": None})
+        for suffix in ("?category_id=", "?category_id=bad",
+                       f"?category_id={category_id}&category_id={parent_id}"):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
         _, history_page = call("GET", 200, path=history, cookie=given_cookie)
         page = json.loads(history_page)
         self.assertEqual(page["publication_id"], str(publication_id))

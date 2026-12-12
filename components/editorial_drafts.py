@@ -107,14 +107,18 @@ def list_editor_drafts(session: Session, *, before: str | None):
     return _editor_publication_list(session, before=before, status="draft", extended=False)
 
 
-def list_editor_materials(session: Session, *, before: str | None, status: str):
+def list_editor_materials(session: Session, *, before: str | None, status: str, category_id: UUID | None = None):
     """Метаданные редакционного списка без текста материалов и персональных данных."""
     if status not in {"all", "draft", "published"}:
         raise ValueError("Некорректный статус материала")
-    return _editor_publication_list(session, before=before, status=status, extended=True)
+    return _editor_publication_list(
+        session, before=before, status=status, extended=True, category_id=category_id,
+    )
 
 
-def _editor_publication_list(session: Session, *, before: str | None, status: str, extended: bool):
+def _editor_publication_list(
+    session: Session, *, before: str | None, status: str, extended: bool, category_id: UUID | None = None,
+):
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
     draft = pub.is_published.is_(False)
     public = and_(pub.is_published.is_(True), pub.published_at <= func.now())
@@ -135,6 +139,8 @@ def _editor_publication_list(session: Session, *, before: str | None, status: st
     q = select(*fields).select_from(source)
     if status != "all":
         q = q.where(draft if status == "draft" else public)
+    if category_id is not None:
+        q = q.where(pub.category_id == category_id)
     if before is not None:
         q = q.where(tuple_(changed, pub.id) < tuple_(*parse_editor_cursor(before)))
     rows = session.execute(q.order_by(changed.desc(), pub.id.desc()).limit(_DRAFT_PAGE_SIZE + 1)).all()

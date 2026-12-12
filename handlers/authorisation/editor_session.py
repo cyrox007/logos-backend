@@ -156,11 +156,11 @@ def _create_category(token, payload):
         return result
 
 
-def _list_drafts(token, before, status=None):
+def _list_drafts(token, before, status=None, category=None):
     with Database.connect_database(editor=True) as db, db.begin():
         resolve_editor(db, token)
         result = (list_editor_drafts(db, before=before) if status is None
-                  else list_editor_materials(db, before=before, status=status))
+                  else list_editor_materials(db, before=before, status=status, category_id=category))
         resolve_editor(db, token)
         return result
 
@@ -337,16 +337,23 @@ def build_router(origin):
             return _error(401, "Сессия редактора недействительна")
         query = request.query_params.multi_items()
         params = dict(query)
-        if len(params) != len(query) or params.keys() - {"before", "status"}:
-            return _error(422, "Для списка материалов допустимы только status и before")
+        if len(params) != len(query) or params.keys() - {"before", "status", "category_id"}:
+            return _error(422, "Для списка материалов допустимы только status, before и category_id")
         try:
+            category = params.get("category_id")
+            if category is not None:
+                parsed_category = UUID(category)
+                if str(parsed_category) != category:
+                    raise ValueError("Invalid category UUID")
+            else:
+                parsed_category = None
             result = await run_in_threadpool(
-                _list_drafts, token, params.get("before"), params.get("status", "all"),
+                _list_drafts, token, params.get("before"), params.get("status", "all"), parsed_category,
             )
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except ValueError:
-            return _error(422, "Проверьте статус или курсор списка материалов")
+            return _error(422, "Проверьте рубрику, статус или курсор списка материалов")
         except (DraftNotFound, SQLAlchemyError):
             return _error(503, "Список материалов временно недоступен")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)

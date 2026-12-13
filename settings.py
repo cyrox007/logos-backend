@@ -8,6 +8,8 @@ class Config:
     FROTEND_URL: str = os.environ.get("FRONTEND_HTTP_PROTOCOL") + os.environ.get("FRONTEND_ADDR") + ':' + os.environ.get("FRONTEND_PORT") 
     SITE_URL: str = os.environ.get("FRONTEND_HTTP_PROTOCOL") + os.environ.get("FRONTEND_ADDR") + ':' + os.environ.get("FRONTEND_PORT")
 
+    EDITOR_ORIGIN: str = os.environ.get("LOGOS_EDITOR_ORIGIN", "")
+
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
     STATICS_FILEPATH: str = os.environ.get("STATICS_DIRNAME")
     STATICS_URLPATH: str = '/' + str(STATICS_FILEPATH)

@@ -1,5 +1,7 @@
 from fastapi import FastAPI, APIRouter, status
 from handlers.authorisation import handlers
+from handlers.authorisation.editor_session import build_router
+from settings import config
 
 def install(app: FastAPI):
     router = APIRouter(prefix='/auth')
@@ -34,3 +36,6 @@ def install(app: FastAPI):
         endpoint=handlers.post_logout
     )
     app.include_router(router)
+    editor = build_router(config.EDITOR_ORIGIN)
+    if editor is not None:
+        app.include_router(editor)

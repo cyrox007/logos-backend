@@ -1,0 +1,1086 @@
+"""Интеграционный тест на отдельной БД с применёнными миграциями."""
+import os
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from threading import Barrier
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+from components.editorial_drafts import (
+    CategoryLimitReached, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, create_editor_category,
+    publish_draft, read_draft, save_draft,
+    render_draft_html, render_reading_html,
+)
+from components.auth.editor_sessions import (
+    EditorAccessDenied, issue_after_verified_login, login_with_editor_access_key,
+    resolve_editor, revoke_editor_session, rotate_editor_access_key,
+)
+
+_DSN = os.getenv("LOGOS_EDITOR_TEST_DSN")
+
+
+_GRAPH_ITEMS = "<li>Начало</li><li>Да</li><li>Нет</li><li>Итог</li>"
+_GRAPH = '<ol data-logos-block="flow-graph" data-logos-edges="1:2,1:3,2:4,3:4">' + _GRAPH_ITEMS + "</ol>"
+_GRAPH_READING = _GRAPH.replace('"><li>', '" role="list"><li>', 1)
+
+
+class FlowReadingContract(TestCase):
+    def test_graph_join_is_canonical_and_old_flows_remain_unchanged(self):
+        unsorted = _GRAPH.replace("1:2,1:3,2:4,3:4", "3:4,1:2,2:4,1:3")
+        old = '<ol data-logos-block="flow"><li>Первый</li><li>Второй</li></ol>'
+        old_reading = old.replace('"><li>', '" role="list"><li>', 1)
+        self.assertEqual(render_reading_html(unsorted + old + _GRAPH), _GRAPH_READING + old_reading + _GRAPH_READING)
+
+    def test_invalid_graph_metadata_falls_back_to_readable_list(self):
+        plain = "<ol>" + _GRAPH_ITEMS + "</ol>"
+        for edges in ("", "1:2,3:4", "1:2,1:3,2:4,4:2", "1:2,1:2,1:3,2:4",
+                      "1:2,1:3,1:13", "01:2,1:3,2:4", "1:2,1:3,2:4," * 12,
+                      "1:2,1:3"):
+            with self.subTest(edges=edges):
+                self.assertEqual(render_reading_html(_GRAPH.replace("1:2,1:3,2:4,3:4", edges)), plain)
+        duplicate = _GRAPH.replace(' data-logos-edges=', ' data-logos-edges="1:2" data-logos-edges=', 1)
+        self.assertEqual(render_reading_html(duplicate), plain)
+        nested = _GRAPH.replace("Итог</li>", "Итог<ul><li>Подпункт</li></ul></li>")
+        self.assertNotIn("data-logos-edges", render_reading_html(nested))
+        self.assertNotIn("data-logos-edges", render_reading_html(_GRAPH.removesuffix("</ol>")))
+
+
+
+class CitationReadingContract(TestCase):
+    def test_footnote_call_and_return_share_existing_heading_fragment_rules(self):
+        article = (
+            '<h2 id="sources">Источники</h2>'
+            '<p id="call-first">Тезис <sup><a href="#note-first">[1]</a></sup></p>'
+            '<ol><li id="note-first">Примечание <a href="#call-first">Назад</a></li></ol>'
+            '<p><a href="/catalog/articles/companion">Связанная статья</a></p>'
+        )
+        expected = article.replace('id="', 'id="logos-section-').replace('href="#', 'href="#logos-section-')
+        self.assertEqual(render_reading_html(article), expected)
+
+    def test_only_unique_valid_ids_on_allowed_targets_are_preserved(self):
+        article = (
+            '<h2 id="unique">Заголовок</h2><p id="unique">Дубль заголовка</p>'
+            '<ol><li id="note-one" id="note-two">Два атрибута</li>'
+            '<li id="note-one">Первый</li><li id="note-one">Дубль</li>'
+            '<li id="NOT-A-FRAGMENT">Некорректный</li></ol>'
+            '<strong id="outside">Другой тег</strong>'
+        )
+        self.assertEqual(
+            render_reading_html(article),
+            '<h2 id="logos-section-unique">Заголовок</h2><p>Дубль заголовка</p>'
+            '<ol><li>Два атрибута</li><li id="logos-section-note-one">Первый</li>'
+            '<li>Дубль</li><li>Некорректный</li></ol><strong>Другой тег</strong>',
+        )
+
+
+@skipUnless(_DSN, "Требуется отдельная PostgreSQL для редакторского теста")
+class DraftContract(TestCase):
+    def setUp(self):
+        target = make_url(_DSN)
+        if target.host != "127.0.0.1" or not (target.database or "").endswith("_test"):
+            self.fail("Только локальная тестовая база с суффиксом _test")
+        self.engine = create_engine(target, connect_args={"options": "-c statement_timeout=5000"})
+        self.addCleanup(self.engine.dispose)
+        self.draft_id, self.published_id, self.user = uuid4(), uuid4(), uuid4()
+        with self.engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
+                                  role,user_image,status,register_date,is_deleted)
+                VALUES(:uid,:phone,:email,'fixture-only','Тест','Редактор','Тест',false,false,
+                       999,'fixture','offline',now(),false)
+            """), {"uid": self.user, "phone": str(self.user), "email": f"{self.user}@example.test"})
+            for publication_id, published in [(self.draft_id, False), (self.published_id, True)]:
+                conn.execute(text("""
+                    INSERT INTO publications(id,slug,title,content,source_type,is_published,published_at)
+                    VALUES(:id,:slug,'Исходный заголовок','Исходный текст','article',:published,now())
+                """), {"id": publication_id, "slug": str(publication_id), "published": published})
+        self.addCleanup(self.remove_fixtures)
+
+    def remove_fixtures(self):
+        with self.engine.begin() as conn:
+            for publication_id in (self.draft_id, self.published_id):
+                conn.execute(text("DELETE FROM publications WHERE id=:id"), {"id": publication_id})
+            conn.execute(text("DELETE FROM users WHERE uid=:uid"), {"uid": self.user})
+
+    def save(self, session, expected, title="Редакция", content="Черновик", publication_id=None):
+        return save_draft(session, publication_id or self.draft_id, expected_version=expected,
+                          editor_uid=self.user, title=title, content=content)
+
+    def test_append_noop_author_and_atomic_rollback(self):
+        with Session(self.engine) as session, session.begin():
+            initial = read_draft(session, self.draft_id)
+            self.assertEqual((initial.version, initial.content), (0, "Исходный текст"))
+            self.assertEqual(self.save(session, 0).version, 1)
+            self.assertEqual(self.save(session, 1).version, 1)
+
+        with Session(self.engine) as session:
+            self.assertEqual(self.save(session, 1, title="Не зафиксировано").version, 2)
+            session.rollback()
+
+        with Session(self.engine) as session, session.begin():
+            self.assertEqual(read_draft(session, self.draft_id).version, 1)
+            self.assertEqual(self.save(session, 1, title="Редакция 2").version, 2)
+            history = session.execute(text("""
+                SELECT version, title, editor_uid FROM publication_draft_revisions
+                WHERE publication_id=:id ORDER BY version
+            """), {"id": self.draft_id}).all()
+            self.assertEqual(history, [(1, "Редакция", self.user), (2, "Редакция 2", self.user)])
+            baseline = session.execute(text("""
+                SELECT title, content, is_published FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).one()
+            self.assertEqual(baseline, ("Исходный заголовок", "Исходный текст", False))
+
+    def test_two_independent_tabs_cannot_overwrite(self):
+        ready = Barrier(2)
+
+        def tab(title):
+            with Session(self.engine) as session, session.begin():
+                initial = read_draft(session, self.draft_id)
+                ready.wait(timeout=5)
+                try:
+                    return ("saved", self.save(session, initial.version, title=title).version, title)
+                except DraftConflict as conflict:
+                    return ("conflict", conflict.current_version, title)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(tab, ("Вкладка A", "Вкладка B")))
+        self.assertCountEqual([(state, version) for state, version, _ in outcomes],
+                              [("saved", 1), ("conflict", 1)])
+        winner = next(title for state, _, title in outcomes if state == "saved")
+        with Session(self.engine) as session:
+            self.assertEqual(read_draft(session, self.draft_id).title, winner)
+
+    def test_two_creations_do_not_reuse_or_overwrite_slug(self):
+        slug = f"concurrent-{self.draft_id}"
+        ready = Barrier(2)
+
+        def remove_created():
+            with self.engine.begin() as conn:
+                conn.execute(text("DELETE FROM publications WHERE slug=:slug"), {"slug": slug})
+        self.addCleanup(remove_created)
+
+        def tab(title):
+            with Session(self.engine) as session, session.begin():
+                ready.wait(timeout=5)
+                try:
+                    return create_draft(session, slug=slug, title=title)
+                except PublicationSlugTaken:
+                    return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(tab, ("Вкладка A", "Вкладка B")))
+        self.assertEqual(outcomes.count(None), 1)
+        winner = next(draft for draft in outcomes if draft is not None)
+        with Session(self.engine) as session:
+            self.assertEqual(read_draft(session, winner.publication_id), winner)
+            self.assertEqual(session.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
+                                             {"slug": slug}).scalar_one(), 1)
+            self.assertIsNone(session.execute(text("SELECT category_id FROM publications WHERE slug=:slug"),
+                                              {"slug": slug}).scalar_one())
+
+    def test_two_categories_cannot_exceed_public_catalog_limit(self):
+        slugs = [f"limit-{uuid4()}", f"limit-{uuid4()}"]
+        with self.engine.connect() as conn:
+            limit = conn.execute(text("SELECT count(*) FROM categories")).scalar_one() + 1
+
+        def cleanup_categories():
+            with self.engine.begin() as conn:
+                conn.execute(text("DELETE FROM categories WHERE slug = ANY(:slugs)"), {"slugs": slugs})
+
+        self.addCleanup(cleanup_categories)
+        start = Barrier(2)
+
+        def create(slug):
+            start.wait(timeout=5)
+            try:
+                with Session(self.engine) as db, db.begin():
+                    create_editor_category(db, slug=slug, title="Проверка лимита")
+                return "created"
+            except CategoryLimitReached:
+                return "limit"
+
+        with patch("components.editorial_drafts.CATEGORY_LIMIT", limit), ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(create, slugs), ["created", "limit"])
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT count(*) FROM categories")).scalar_one(), limit)
+
+    def test_published_missing_and_invalid_rejected(self):
+        with Session(self.engine) as session, session.begin():
+            for publication_id in (self.published_id, uuid4()):
+                with self.assertRaises(DraftNotFound):
+                    read_draft(session, publication_id)
+                with self.assertRaises(DraftNotFound):
+                    self.save(session, 0, publication_id=publication_id)
+            for version, title, content in [(True, "Заголовок", ""), (0, " ", ""), (0, "Тема", "ю" * (256 * 1024 + 1))]:
+                with self.assertRaises(ValueError):
+                    self.save(session, version, title, content)
+            self.assertEqual(read_draft(session, self.draft_id).version, 0)
+
+    def test_explicit_editor_grant_digest_and_immediate_revocation(self):
+        def set_grant(session, granted):
+            statement = (
+                "INSERT INTO editor_grants(user_uid) VALUES(:uid)" if granted
+                else "DELETE FROM editor_grants WHERE user_uid=:uid"
+            )
+            session.execute(text(statement), {"uid": self.user})
+
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("UPDATE users SET role=1 WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                issue_after_verified_login(session, self.user)
+            set_grant(session, True)
+            first = issue_after_verified_login(session, self.user)
+            second = issue_after_verified_login(session, self.user)
+            self.assertNotEqual(first, second)
+            self.assertEqual(resolve_editor(session, first), self.user)
+            self.assertEqual(resolve_editor(session, second), self.user)
+            stored = session.execute(text("""
+                SELECT token_digest, extract(epoch FROM expires_at - created_at)
+                FROM editor_sessions WHERE user_uid=:uid
+            """), {"uid": self.user}).all()
+            self.assertCountEqual(stored, [(sha256(k.encode()).hexdigest(), 28800) for k in (first, second)])
+            self.assertTrue(revoke_editor_session(session, first))
+            self.assertFalse(revoke_editor_session(session, first))
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, first)
+
+        with Session(self.engine) as session, session.begin():
+            self.assertEqual(resolve_editor(session, second), self.user)
+            set_grant(session, False)
+            set_grant(session, True)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, second)
+            self.assertEqual(resolve_editor(session, issue_after_verified_login(session, self.user)), self.user)
+
+    def test_expired_malformed_and_deleted_editor_sessions_are_rejected(self):
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            key = issue_after_verified_login(session, self.user)
+            active_key = issue_after_verified_login(session, self.user)
+            session.execute(text("""
+                UPDATE editor_sessions SET created_at=now()-interval '9 hours', expires_at=now()-interval '1 hour'
+                WHERE token_digest=:digest
+            """), {"digest": sha256(key.encode()).hexdigest()})
+            for token in ("", "legacy-token", "logos_ed_" + "0" * 64, key):
+                with self.assertRaises(EditorAccessDenied):
+                    resolve_editor(session, token)
+            session.execute(text("UPDATE users SET is_deleted=true WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, active_key)
+            with self.assertRaises(EditorAccessDenied):
+                issue_after_verified_login(session, self.user)
+
+    def test_publish_reviewed_version_only_with_active_editor_and_keep_history(self):
+        def state(session):
+            return session.execute(text("""
+                SELECT title, content, is_published, draft_version
+                FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).one()
+
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            old_token = issue_after_verified_login(session, self.user)
+            token = issue_after_verified_login(session, self.user)
+            self.save(session, 0, content="")
+            with self.assertRaises(ValueError):
+                publish_draft(session, self.draft_id, expected_version=1, editor_token=token)
+            self.save(session, 1, title="Проверено", content="<p>Статья</p>")
+            self.assertTrue(revoke_editor_session(session, old_token))
+            with self.assertRaises(EditorAccessDenied):
+                publish_draft(session, self.draft_id, expected_version=2, editor_token=old_token)
+            with self.assertRaises(DraftConflict) as conflict:
+                publish_draft(session, self.draft_id, expected_version=1, editor_token=token)
+            self.assertEqual(conflict.exception.current_version, 2)
+            self.assertEqual(state(session), ("Исходный заголовок", "Исходный текст", False, 2))
+
+        with Session(self.engine) as session:
+            publish_draft(session, self.draft_id, expected_version=2, editor_token=token)
+            self.assertEqual(state(session), ("Проверено", "<p>Статья</p>", True, 2))
+            session.rollback()
+
+        with Session(self.engine) as session, session.begin():
+            self.assertFalse(state(session).is_published)
+            self.assertEqual(read_draft(session, self.draft_id).version, 2)
+            self.assertEqual(publish_draft(
+                session, self.draft_id, expected_version=2, editor_token=token,
+            ).version, 2)
+            published_at = session.execute(text("""
+                SELECT published_at FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).scalar_one()
+            self.assertIsNotNone(published_at)
+            with self.assertRaises(DraftNotFound):
+                publish_draft(session, self.draft_id, expected_version=2, editor_token=token)
+            self.assertEqual(session.execute(text("""
+                SELECT published_at FROM publications WHERE id=:id
+            """), {"id": self.draft_id}).scalar_one(), published_at)
+            self.assertEqual(session.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": self.draft_id}).scalar_one(), 2)
+
+    def test_reviewed_graph_round_trips_from_private_preview_to_public_reading(self):
+        with Session(self.engine) as session, session.begin():
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            editor_token = issue_after_verified_login(session, self.user)
+            self.assertEqual(self.save(session, 0, content=_GRAPH).version, 1)
+        with Session(self.engine) as session, session.begin():
+            saved = read_draft(session, self.draft_id)
+            self.assertEqual(saved.content, _GRAPH)
+            self.assertEqual(render_draft_html(session, saved.content), _GRAPH_READING)
+            self.assertFalse(session.execute(text(
+                "SELECT is_published FROM publications WHERE id=:id"
+            ), {"id": self.draft_id}).scalar_one())
+            publish_draft(session, self.draft_id, expected_version=1, editor_token=editor_token)
+        with Session(self.engine) as session:
+            published = session.execute(text(
+                "SELECT content FROM publications WHERE id=:id AND is_published"
+            ), {"id": self.draft_id}).scalar_one()
+            self.assertEqual(render_reading_html(published), _GRAPH_READING)
+
+    def test_publish_confirmed_images_together_and_keep_the_library_private(self):
+        from io import BytesIO
+        from json import loads
+        from unittest.mock import patch
+
+        from PIL import Image
+        from starlette.requests import Request
+
+        from components.editorial_drafts import PrivateDraftImages
+        from components.editorial_media import prepare_editor_image, read_editor_image, store_editor_image
+        from handlers.main import handlers
+
+        output = BytesIO()
+        Image.new("RGB", (2, 2)).save(output, format="PNG")
+        png = prepare_editor_image(output.getvalue(), "image/png", "Проверка.png")
+        with Session(self.engine) as db, db.begin():
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            token = issue_after_verified_login(db, self.user)
+            source = UUID(store_editor_image(db, png)["id"])
+            marker = f'<img data-logos-editor-image="{source}" alt="Проверка &amp; подпись">'
+            caption = "<figcaption><em>Рис. 1.</em> Обзор &amp; детали</figcaption>"
+            self.save(db, 0, content="<p>Снимок</p><figure>" + marker + caption + "</figure>" + marker)
+
+        def remove_source():
+            with self.engine.begin() as db:
+                db.execute(text("DELETE FROM media_assets WHERE id=:uid"), {"uid": source})
+
+        self.addCleanup(remove_source)
+        request = Request({"type": "http", "method": "GET", "headers": []})
+        head = Request({"type": "http", "method": "HEAD", "headers": []})
+        with patch.object(handlers, "_public_content_engine", return_value=self.engine):
+            with Session(self.engine) as db:
+                with self.assertRaises(PrivateDraftImages):
+                    publish_draft(db, self.draft_id, expected_version=1, editor_token=token)
+                publish_draft(db, self.draft_id, expected_version=1, editor_token=token, include_images=True)
+                self.assertEqual(handlers.get_public_publication(request, str(self.draft_id)).status_code, 404)
+                db.rollback()
+            with Session(self.engine) as db, db.begin():
+                self.assertEqual(db.scalar(text("SELECT count(*) FROM publication_image_snapshots "
+                                                "WHERE publication_id=:id"), {"id": self.draft_id}), 0)
+                publish_draft(db, self.draft_id, expected_version=1, editor_token=token, include_images=True)
+            article = loads(handlers.get_public_publication(request, str(self.draft_id)).body)["item"]
+            with Session(self.engine) as db:
+                copy_id = db.scalar(text("SELECT id FROM publication_image_snapshots "
+                                         "WHERE publication_id=:id"), {"id": self.draft_id})
+                original = read_editor_image(db, source)
+                self.assertEqual(bytes(original.private_image), png[3])
+                self.assertIs(db.scalar(text("SELECT is_public FROM media_assets WHERE id=:id"), {"id": source}), False)
+            path = f"/api/public/v1/sites/logos/publications/{self.draft_id}/images/{copy_id}"
+            image = f'<img src="{path}" alt="Проверка &amp; подпись" loading="lazy">'
+            self.assertEqual(article["content"], "<p>Снимок</p><figure>" + image + caption + "</figure>" + image)
+            self.assertNotIn(str(source), article["content"])
+            response = handlers.get_public_publication_image(request, self.draft_id, copy_id)
+            self.assertEqual((response.status_code, response.body), (200, png[3]))
+            self.assertEqual(response.headers["content-type"], "image/png")
+            metadata = handlers.get_public_publication_image(head, self.draft_id, copy_id)
+            self.assertEqual((metadata.status_code, metadata.body), (200, b""))
+            self.assertEqual(metadata.headers["content-length"], str(len(png[3])))
+            self.assertEqual(handlers.get_public_publication_image(
+                request, self.published_id, copy_id).status_code, 404)
+            self.assertEqual(handlers.get_public_publication_image(
+                request, self.draft_id, source).status_code, 404)
+
+    def test_editor_access_key_is_distinct_and_rotation_revokes_sessions(self):
+        with Session(self.engine) as session, session.begin():
+            with self.assertRaises(EditorAccessDenied):
+                rotate_editor_access_key(session, self.user)
+            session.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": self.user})
+            self.assertIsNone(session.execute(text("""
+                SELECT access_key_digest FROM editor_grants WHERE user_uid=:uid
+            """), {"uid": self.user}).scalar_one())
+            first = rotate_editor_access_key(session, self.user)
+            old_session = login_with_editor_access_key(session, first)
+            self.assertEqual(resolve_editor(session, old_session), self.user)
+            stored = session.execute(text("""
+                SELECT access_key_digest FROM editor_grants WHERE user_uid=:uid
+            """), {"uid": self.user}).scalar_one()
+            self.assertEqual(stored, sha256(first.encode()).hexdigest())
+            for wrong in ("", "logos_key_" + "0" * 64, old_session):
+                with self.assertRaises(EditorAccessDenied):
+                    login_with_editor_access_key(session, wrong)
+
+        with Session(self.engine) as session:
+            not_committed = rotate_editor_access_key(session, self.user)
+            session.rollback()
+
+        with Session(self.engine) as session, session.begin():
+            self.assertEqual(resolve_editor(session, old_session), self.user)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, not_committed)
+            second = rotate_editor_access_key(session, self.user)
+            self.assertNotEqual(first, second)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, first)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, old_session)
+            new_session = login_with_editor_access_key(session, second)
+            self.assertEqual(resolve_editor(session, new_session), self.user)
+            session.execute(text("UPDATE users SET is_deleted=true WHERE uid=:uid"), {"uid": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_access_key(session, second)
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(session, new_session)
+
+
+@skipUnless(_DSN and os.getenv("LOGOS_EDITOR_TEST_HTTPS"), "Требуется запущенный HTTPS-стенд")
+class EditorHTTPContract(TestCase):
+    def test_key_cookie_versioned_draft_publication_and_logout(self):
+        import json
+        import ssl
+        from hashlib import sha256
+        from io import BytesIO
+        from http.cookies import SimpleCookie
+        from pathlib import Path
+        from urllib.error import HTTPError
+        from urllib.parse import quote, urlencode, urlsplit
+        from urllib.request import Request, urlopen
+
+        from PIL import Image, PngImagePlugin
+
+        origin = os.environ["LOGOS_EDITOR_TEST_HTTPS"]
+        host = urlsplit(origin).hostname
+        target = make_url(_DSN)
+        if host != "127.0.0.1" or target.host != host or not (target.database or "").endswith("_test"):
+            self.fail("Только локальный HTTPS-стенд и БД с суффиксом _test")
+        context = ssl.create_default_context(cafile=os.environ["LOGOS_EDITOR_TEST_CERT"])
+        engine = create_engine(target)
+        self.addCleanup(engine.dispose)
+        uid = uuid4()
+        publication_id = uuid4()
+        other_drafts = [uuid4() for _ in range(21)]
+        future_id = uuid4()
+        media_ids = sorted(uuid4() for _ in range(21))
+        upload_ids = []
+        new_slug = f"new-{uuid4()}"
+        attachment_slug = f"attachment-{uuid4()}"
+        denied_slug = f"denied-{uuid4()}"
+        parent_id, category_id = uuid4(), uuid4()
+        created_category_slug = f"editor-category-{uuid4()}"
+        with Session(engine) as db, db.begin():
+            db.execute(text("INSERT INTO categories(id,slug,title) VALUES(:id,:slug,'Раздел')"),
+                       {"id": parent_id, "slug": f"parent-{parent_id}"})
+            db.execute(text("INSERT INTO categories(id,slug,title,parent_id) VALUES(:id,:slug,'Подраздел',:parent)"),
+                       {"id": category_id, "slug": f"child-{category_id}", "parent": parent_id})
+            db.execute(text("""
+                INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,
+                                  role,user_image,status,register_date,is_deleted)
+                VALUES(:id,:unique,:email,'fixture-only','Тест','Редактор','Тест',false,false,
+                       999,'fixture','offline',now(),false)
+            """), {"id": uid, "unique": str(uid), "email": f"{uid}@example.test"})
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:id)"), {"id": uid})
+            db.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published)
+                VALUES(:id,:slug,'Черновик','Начальный текст','article',false)
+            """), {"id": publication_id, "slug": f"draft-{publication_id}"})
+            key = rotate_editor_access_key(db, uid)
+        def remove_user():
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": media_ids + upload_ids})
+                conn.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
+                             {"ids": [publication_id, future_id, *other_drafts]})
+                conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied, :attachment)"),
+                             {"new": new_slug, "denied": denied_slug, "attachment": attachment_slug})
+                conn.execute(text("DELETE FROM categories WHERE slug=:slug"), {"slug": created_category_slug})
+                conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": category_id})
+                conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": parent_id})
+                conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
+        self.addCleanup(remove_user)
+
+        def call(method, expected, payload=None, *, source=origin, cookie=None,
+                 path="/api/editor/session", fetch_site=None, raw=None, extra=None, registered=True):
+            headers = {}
+            if source:
+                headers["Origin"] = source
+            if cookie:
+                headers["Cookie"] = cookie
+            if fetch_site:
+                headers["Sec-Fetch-Site"] = fetch_site
+            headers.update(extra or {})
+            data = raw
+            if payload is not None:
+                data = json.dumps(payload).encode()
+                headers["Content-Type"] = "application/json"
+            req = Request(origin + path, method=method, data=data, headers=headers)
+            try:
+                result = urlopen(req, timeout=5, context=context)
+            except HTTPError as exc:
+                result = exc
+            with result:
+                self.assertEqual(result.status, expected)
+                body = result.read()
+                self.assertNotIn(key.encode(), body)
+                if registered and path.startswith("/api/editor/") and expected != 405:
+                    self.assertEqual(result.headers["Cache-Control"], "no-store")
+                return result.headers, body
+
+        no_origin, _ = call("POST", 403, {"access_key": key}, source=None)
+        self.assertIsNone(no_origin["Set-Cookie"])
+        invalid, _ = call("POST", 401, {"access_key": "test-key-not-issued"})
+        self.assertIsNone(invalid["Set-Cookie"])
+        call("POST", 413, {"access_key": "x" * 300})
+        cookie_header, body = call("POST", 204, {"access_key": key})
+        self.assertEqual(body, b"")
+        self.assertNotIn("Domain=", cookie_header["Set-Cookie"])
+        cookie = SimpleCookie(cookie_header["Set-Cookie"])
+        editor = cookie["__Secure-logos-editor"]
+        self.assertTrue(editor["secure"] and editor["httponly"])
+        self.assertEqual(editor["samesite"].lower(), "strict")
+        self.assertEqual(editor["path"], "/api/editor")
+        self.assertEqual(editor["max-age"], "28800")
+        given_cookie = f"{editor.key}={editor.value}"
+        with Session(engine) as db:
+            self.assertEqual(resolve_editor(db, editor.value), uid)
+            db_count = db.execute(text("SELECT count(*) FROM editor_sessions WHERE user_uid=:id"),
+                                  {"id": uid}).scalar_one()
+            self.assertEqual(db_count, 1)
+        call("GET", 200, path="/api/public/v1/sites/logos/publications/stable-fixture")
+        draft = f"/api/editor/drafts/{publication_id}"
+        call("GET", 401, path=draft)
+        call("GET", 403, path=draft, cookie=given_cookie, source=None)
+        _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
+                                              "title": "Черновик", "content": "Начальный текст"})
+        category_path = "/api/editor/categories"
+        category_payload = {"slug": created_category_slug, "title": "  Новая рубрика  ", "parent_id": str(parent_id)}
+        call("POST", 401, category_payload, path=category_path)
+        call("POST", 403, category_payload, path=category_path, cookie=given_cookie, source="https://elsewhere.test")
+        call("POST", 403, category_payload, path=category_path, cookie=given_cookie, source=None)
+        for override in ({"title": " "}, {"title": "я" * 51}, {"slug": "bad/slug"},
+                         {"parent_id": str(uuid4())}, {"parent_id": True}, {"extra": "не поле"}):
+            call("POST", 422, category_payload | override, path=category_path, cookie=given_cookie)
+        _, created_category = call("POST", 201, category_payload, path=category_path, cookie=given_cookie)
+        created_category = json.loads(created_category)
+        UUID(created_category["id"])
+        self.assertEqual(created_category, {"id": created_category["id"], "slug": created_category_slug,
+                                            "title": "Новая рубрика", "parent_id": str(parent_id)})
+        call("POST", 409, category_payload | {"title": "Не перезаписывать"}, path=category_path, cookie=given_cookie)
+        _, public_category_rows = call("GET", 200, path="/api/public/v1/sites/logos/categories")
+        public_category = next(row for row in json.loads(public_category_rows)["items"]
+                               if row["slug"] == created_category_slug)
+        self.assertEqual({key: public_category[key] for key in created_category}, created_category)
+        call("DELETE", 405, path=category_path, cookie=given_cookie)
+        drafts = "/api/editor/drafts"
+        call("GET", 401, path=drafts)
+        call("GET", 403, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=drafts, cookie=given_cookie, source=None)
+        _, initial_list = call("GET", 200, path=drafts, cookie=given_cookie,
+                               source=None, fetch_site="same-origin")
+        initial_item = json.loads(initial_list)["items"][0]
+        self.assertEqual((initial_item["title"], initial_item["version"]), ("Черновик", 0))
+        self.assertEqual(set(initial_item), {"publication_id", "title", "version", "updated_at"})
+        media = "/api/editor/media"
+        call("GET", 401, path=media)
+        call("GET", 403, path=media, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=media, cookie=given_cookie, source=None)
+        call("GET", 422, path=media + "?before=invalid", cookie=given_cookie)
+        call("GET", 422, path=media + "?before=one&before=two", cookie=given_cookie)
+        call("DELETE", 405, path=media, cookie=given_cookie)
+        _, empty_media = call("GET", 200, path=media, cookie=given_cookie,
+                              source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(empty_media), {"items": [], "next_before": None})
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO media_assets(id,storage_key,original_name,extension,mime_type,size_bytes,
+                                         sha256,alt_text,is_public,created_at)
+                VALUES(:id,:storage,'Иллюстрация.png','png','image/png',12,:sha,'Описание',:public,
+                       '2026-01-01T00:00:00+00:00')
+            """), [{"id": uid, "storage": f"private-key/{uid}", "sha": "a" * 64, "public": i == 0}
+                   for i, uid in enumerate(media_ids)])
+        headers, first = call("GET", 200, path=media, cookie=given_cookie)
+        self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        page = json.loads(first)
+        self.assertEqual([item["id"] for item in page["items"]], list(map(str, media_ids[:0:-1])))
+        self.assertEqual(page["items"][0], {
+            "id": str(media_ids[-1]), "name": "Иллюстрация.png", "mime_type": "image/png", "size_bytes": 12,
+            "alt_text": "Описание", "is_public": False, "created_at": "2026-01-01T00:00:00+00:00",
+        })
+        _, last = call("GET", 200, path=f"{media}?{urlencode({'before': page['next_before']})}",
+                       cookie=given_cookie)
+        last_page = json.loads(last)
+        self.assertIsNone(last_page["next_before"])
+        self.assertEqual(len(last_page["items"]), 1)
+        self.assertEqual(last_page["items"][0]["id"], str(media_ids[0]))
+        self.assertIs(last_page["items"][0]["is_public"], True)
+        call("GET", 404, path=f"/api/public/v1/sites/logos/media/{media_ids[-1]}")
+        for asset_id in (str(media_ids[0]), str(media_ids[-1]), str(uuid4()), "invalid"):
+            media_probe = f"{media}/{asset_id}/preview"
+            call("GET", 404, path=media_probe, cookie=given_cookie)
+            call("GET", 401, path=media_probe)
+
+        with BytesIO() as raw:
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("Comment", "synthetic-hidden-marker")
+            Image.new("RGBA", (6, 4), (30, 60, 90, 120)).save(raw, "PNG", pnginfo=metadata)
+            fixture_png = raw.getvalue()
+        with BytesIO() as raw:
+            orientation = Image.Exif()
+            orientation[274] = 6
+            Image.new("RGB", (6, 4), (30, 60, 90)).save(raw, "JPEG", exif=orientation)
+            fixture_jpg = raw.getvalue()
+        upload = {"Content-Type": "image/png", "X-Logos-Filename": quote("Пример.png")}
+        call("POST", 403, path=media, cookie=given_cookie, source=None, raw=fixture_png, extra=upload)
+        call("POST", 401, path=media, raw=fixture_png, extra=upload)
+        call("POST", 415, path=media, cookie=given_cookie, raw=b"<svg/>",
+             extra={**upload, "Content-Type": "image/svg+xml"})
+        call("POST", 422, path=media, cookie=given_cookie, raw=fixture_jpg, extra=upload)
+        call("POST", 422, path=media, cookie=given_cookie, raw=fixture_png,
+             extra={**upload, "X-Logos-Filename": quote("../file.png")})
+        call("POST", 413, path=media, cookie=given_cookie, raw=b"0" * (4 * 1024 * 1024 + 1), extra=upload)
+        with BytesIO() as raw:
+            Image.new("1", (4097, 1)).save(raw, "PNG")
+            call("POST", 422, path=media, cookie=given_cookie, raw=raw.getvalue(), extra=upload)
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT count(*) FROM media_assets WHERE private_image IS NOT NULL")).scalar_one(), 0)
+        variants = [("image/png", "Пример.png", fixture_png, "RGBA", (6, 4)),
+                    ("image/jpeg", "Пример.jpg", fixture_jpg, "RGB", (4, 6))]
+        for mime, name, fixture, mode, size in variants:
+            headers, created_body = call("POST", 201, path=media, cookie=given_cookie, raw=fixture,
+                                         extra={"Content-Type": mime, "X-Logos-Filename": quote(name)})
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            created = json.loads(created_body)
+            asset_uid = UUID(created["id"])
+            upload_ids.append(asset_uid)
+            self.assertEqual(set(created), set(page["items"][0]))
+            self.assertEqual((created["name"], created["mime_type"], created["is_public"]), (name, mime, False))
+            with engine.connect() as conn:
+                row = conn.execute(text("SELECT private_image, storage_key, sha256 FROM media_assets WHERE id=:uid"),
+                                   {"uid": asset_uid}).one()
+            saved_bytes = bytes(row.private_image)
+            self.assertEqual(len(saved_bytes), created["size_bytes"])
+            self.assertEqual(sha256(saved_bytes).hexdigest(), row.sha256)
+            self.assertNotIn(b"synthetic-hidden-marker", saved_bytes)
+            with Image.open(BytesIO(saved_bytes)) as image:
+                self.assertEqual((image.mode, image.size), (mode, size))
+                self.assertEqual(len(image.getexif()), 0)
+            media_probe = f"{media}/{asset_uid}/preview"
+            call("GET", 401, path=media_probe)
+            call("GET", 403, path=media_probe, cookie=given_cookie, source=None)
+            call("GET", 403, path=media_probe, cookie=given_cookie, source=None, fetch_site="cross-site")
+            call("GET", 403, path=media_probe, cookie=given_cookie, source="https://elsewhere.test",
+                 fetch_site="same-origin")
+            call("GET", 422, path=media_probe + "?download=1", cookie=given_cookie)
+            call("POST", 405, path=media_probe, cookie=given_cookie)
+            headers, preview_bytes = call("GET", 200, path=media_probe, cookie=given_cookie,
+                                          source=None, fetch_site="same-origin")
+            self.assertEqual(preview_bytes, saved_bytes)
+            self.assertEqual(headers["Content-Length"], str(len(saved_bytes)))
+            self.assertEqual(headers["Content-Type"], mime)
+            self.assertEqual(headers["Content-Disposition"], "inline")
+            self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertIsNone(headers["ETag"])
+            self.assertIsNone(headers["Access-Control-Allow-Origin"])
+            for path in (f"/api/public/v1/sites/logos/media/{asset_uid}", f"/static/{row.storage_key}",
+                         f"/api/editor/media/{asset_uid}"):
+                call("GET", 404, path=path, registered=False)
+        _, listed = call("GET", 200, path=media, cookie=given_cookie)
+        self.assertEqual({item["id"] for item in json.loads(listed)["items"][:2]}, set(map(str, upload_ids)))
+        quota_ids = [uuid4() for _ in range(16)]
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO media_assets(id,storage_key,original_name,extension,mime_type,size_bytes,sha256,private_image)
+                VALUES(:id,:key,'Лимит.png','png','image/png',4194304,:sha,
+                       decode(repeat('00',4194304),'hex'))
+            """), [{"id": uid, "key": f"quota/{uid}", "sha": "a" * 64} for uid in quota_ids])
+        try:
+            call("POST", 409, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM media_assets WHERE id = ANY(:ids)"), {"ids": quota_ids})
+        history = f"{draft}/revisions"
+        call("GET", 401, path=history)
+        call("GET", 403, path=history, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 403, path=history + "/1", cookie=given_cookie, source=None)
+        _, empty = call("GET", 200, path=history, cookie=given_cookie, source=None, fetch_site="same-origin")
+        self.assertEqual(json.loads(empty), {"publication_id": str(publication_id), "current_version": 0,
+                                            "items": [], "next_before": None})
+        call("GET", 404, path=history + "/1", cookie=given_cookie)
+        update = {"expected_version": 0, "title": "Новая версия", "content": "Рабочий текст"}
+        call("PUT", 403, update, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
+        call("PUT", 422, {**update, "expected_version": True}, path=draft, cookie=given_cookie)
+        call("PUT", 413, {**update, "content": "a" * (1600 * 1024)}, path=draft, cookie=given_cookie)
+        _, saved = call("PUT", 200, update, path=draft, cookie=given_cookie)
+        self.assertEqual(json.loads(saved), {"publication_id": str(publication_id), "version": 1,
+                                            "title": update["title"], "content": update["content"]})
+        _, conflict = call("PUT", 409, {**update, "title": "Устаревшая вкладка"}, path=draft,
+                           cookie=given_cookie)
+        self.assertEqual(json.loads(conflict)["current_version"], 1)
+        _, readback = call("GET", 200, path=draft, cookie=given_cookie)
+        self.assertEqual(saved, readback)
+        _, noop = call("PUT", 200, {**update, "expected_version": 1}, path=draft, cookie=given_cookie)
+        self.assertEqual(saved, noop)
+        with Session(engine) as db:
+            snapshot = db.execute(text("""
+                SELECT version,editor_uid FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).one()
+            self.assertEqual(tuple(snapshot), (1, uid))
+        for version in range(2, 23):
+            _, saved = call("PUT", 200, {**update, "expected_version": version - 1,
+                            "title": f"Версия {version}"}, path=draft, cookie=given_cookie)
+            self.assertEqual(json.loads(saved)["version"], version)
+        with Session(engine) as db:
+            persisted = read_draft(db, publication_id)
+        with Session(engine) as db, db.begin():
+            db.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published,updated_at)
+                VALUES(:id,:slug,'Карточка черновика','Скрытый текст списка','article',false,
+                       '2020-01-03T00:00:00+00:00'::timestamptz)
+            """), [{"id": item, "slug": f"draft-{item}"} for item in other_drafts])
+        _, list_page = call("GET", 200, path=drafts, cookie=given_cookie)
+        first = json.loads(list_page)
+        self.assertEqual(len(first["items"]), 20)
+        newest = first["items"][0]
+        self.assertEqual((newest["publication_id"], newest["title"], newest["version"]),
+                         (str(publication_id), "Версия 22", 22))
+        self.assertNotIn("Скрытый текст списка".encode(), list_page)
+        self.assertNotIn(str(uid).encode(), list_page)
+        cursor = "?" + urlencode({"before": first["next_before"]})
+        _, next_list = call("GET", 200, path=drafts + cursor, cookie=given_cookie)
+        second = json.loads(next_list)
+        self.assertIsNone(second["next_before"])
+        self.assertEqual(len(second["items"]), 2)
+        ordered_ids = [str(publication_id)] + sorted((str(item) for item in other_drafts), reverse=True)
+        self.assertEqual([row["publication_id"] for row in first["items"] + second["items"]], ordered_ids)
+        for suffix in ["?before=", "?before=invalid", "?before=" + "a" * 81,
+                       "?before=x&before=y", "?other=1"]:
+            call("GET", 422, path=drafts + suffix, cookie=given_cookie)
+        materials = "/api/editor/materials"
+        call("GET", 401, path=materials)
+        call("GET", 403, path=materials, cookie=given_cookie, source="https://elsewhere.test")
+        for suffix in ("?status=unknown", "?status=all&status=draft", "?before=invalid", "?other=1"):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO publications(id,slug,title,content,source_type,is_published,published_at)
+                VALUES(:id,:slug,'Будущий материал','Не выдавать текст','article',true,now()+interval '1 day')
+            """), {"id": future_id, "slug": f"future-{future_id}"})
+        _, material_rows = call("GET", 200, path=materials, cookie=given_cookie)
+        material_rows = json.loads(material_rows)["items"]
+        self.assertIn("published", {item["status"] for item in material_rows})
+        future = next(item for item in material_rows if item["publication_id"] == str(future_id))
+        self.assertEqual((future["status"], future["slug"], future["category_slug"]), ("pending", None, None))
+        _, pending = call("GET", 200, path=materials + "?status=pending", cookie=given_cookie)
+        self.assertEqual(json.loads(pending), {"items": [future], "next_before": None})
+        _, other_rubric = call("GET", 200, path=materials + "?" +
+                               urlencode({"status": "pending", "category_id": str(category_id)}), cookie=given_cookie)
+        self.assertEqual(json.loads(other_rubric), {"items": [], "next_before": None})
+        _, live = call("GET", 200, path=materials + "?status=published", cookie=given_cookie)
+        live = json.loads(live)["items"]
+        self.assertEqual([item["slug"] for item in live], ["stable-fixture"])
+        self.assertTrue(all(item["status"] == "published" for item in live))
+        _, material_first = call("GET", 200, path=materials + "?status=draft", cookie=given_cookie)
+        first_drafts = json.loads(material_first)
+        query = urlencode({"before": first_drafts["next_before"], "status": "draft"})
+        _, material_second = call("GET", 200, path=materials + "?" + query, cookie=given_cookie)
+        material_drafts = first_drafts["items"] + json.loads(material_second)["items"]
+        self.assertEqual([row["publication_id"] for row in material_drafts], ordered_ids)
+        for row in material_drafts:
+            self.assertEqual(set(row), {"publication_id", "title", "version", "updated_at", "status", "slug", "category_slug"})
+            self.assertEqual((row["status"], row["slug"], row["category_slug"]), ("draft", None, None))
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE publications SET category_id=:category WHERE id = ANY(:ids)"),
+                         {"category": category_id, "ids": other_drafts})
+        scope = {"status": "draft", "category_id": str(category_id)}
+        _, scoped = call("GET", 200, path=materials + "?" + urlencode(scope), cookie=given_cookie)
+        scoped = json.loads(scoped)
+        self.assertEqual(len(scoped["items"]), 20)
+        self.assertIsNotNone(scoped["next_before"])
+        _, remaining = call("GET", 200, path=materials + "?" +
+                            urlencode({**scope, "before": scoped["next_before"]}), cookie=given_cookie)
+        remaining = json.loads(remaining)
+        self.assertIsNone(remaining["next_before"])
+        self.assertEqual([row["publication_id"] for row in scoped["items"] + remaining["items"]],
+                         sorted((str(item) for item in other_drafts), reverse=True))
+        _, parent_only = call("GET", 200, path=materials + "?" +
+                              urlencode({**scope, "category_id": str(parent_id)}), cookie=given_cookie)
+        self.assertEqual(json.loads(parent_only), {"items": [], "next_before": None})
+        exact_query = "?" + urlencode({"publication_id": ordered_ids[-1]})
+        call("GET", 401, path=materials + exact_query)
+        headers, exact = call("GET", 200, path=materials + exact_query, cookie=given_cookie)
+        self.assertIn("no-store", headers.get("Cache-Control", ""))
+        self.assertEqual(json.loads(exact), {"items": [material_drafts[-1]], "next_before": None})
+        _, exact_future = call("GET", 200, path=materials + "?publication_id=" + str(future_id),
+                               cookie=given_cookie)
+        self.assertEqual(json.loads(exact_future), {"items": [future], "next_before": None})
+        _, missing = call("GET", 200, path=materials + "?publication_id=" + str(uuid4()),
+                          cookie=given_cookie)
+        self.assertEqual(json.loads(missing), {"items": [], "next_before": None})
+        for suffix in ("?publication_id=bad", exact_query + "&status=all",
+                       exact_query + "&publication_id=" + ordered_ids[0]):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        for suffix in ("?category_id=", "?category_id=bad",
+                       f"?category_id={category_id}&category_id={parent_id}"):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        _, history_page = call("GET", 200, path=history, cookie=given_cookie)
+        page = json.loads(history_page)
+        self.assertEqual(page["publication_id"], str(publication_id))
+        self.assertEqual(page["current_version"], 22)
+        self.assertEqual([v["version"] for v in page["items"]], list(range(22, 2, -1)))
+        self.assertEqual(page["next_before"], 3)
+        self.assertEqual(set(page["items"][0]), {"version", "title", "created_at"})
+        self.assertIsNotNone(datetime.fromisoformat(page["items"][0]["created_at"]).tzinfo)
+        _, older = call("GET", 200, path=history + "?before=3", cookie=given_cookie)
+        self.assertEqual([v["version"] for v in json.loads(older)["items"]], [2, 1])
+        self.assertIsNone(json.loads(older)["next_before"])
+        _, detail = call("GET", 200, path=history + "/1", cookie=given_cookie)
+        old = json.loads(detail)
+        self.assertEqual(set(old), {"publication_id", "version", "title", "content", "created_at"})
+        self.assertEqual((old["version"], old["title"], old["content"]),
+                         (1, update["title"], update["content"]))
+        for suffix in ["?before=0", "?before=2147483648", "?before=1&before=2", "?other=1", "/0", "/x"]:
+            call("GET", 422, path=history + suffix, cookie=given_cookie)
+        call("GET", 404, path=history + "/23", cookie=given_cookie)
+        call("GET", 404, path=f"/api/editor/drafts/{uuid4()}/revisions", cookie=given_cookie)
+        with Session(engine) as db:
+            self.assertEqual(read_draft(db, publication_id), persisted)
+            self.assertEqual(db.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).scalar_one(), 22)
+        call("GET", 404, path=f"/api/editor/drafts/{uuid4()}", cookie=given_cookie)
+        public = f"/api/public/v1/sites/logos/publications/draft-{publication_id}"
+        publish = f"{draft}/publish"
+        reviewed = {"expected_version": 22}
+        call("POST", 401, reviewed, path=publish)
+        call("POST", 403, reviewed, path=publish, cookie=given_cookie, source=None)
+        call("POST", 422, {"expected_version": True}, path=publish, cookie=given_cookie)
+        _, stale = call("POST", 409, {"expected_version": 0}, path=publish, cookie=given_cookie)
+        self.assertEqual(json.loads(stale)["current_version"], 22)
+        call("GET", 404, path=public)
+        _, published = call("POST", 200, reviewed, path=publish, cookie=given_cookie)
+        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 22})
+        _, public_data = call("GET", 200, path=public)
+        public_item = json.loads(public_data)["item"]
+        self.assertEqual((public_item["title"], public_item["content"]), (persisted.title, persisted.content))
+        call("GET", 404, path=draft, cookie=given_cookie)
+        _, published_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertNotIn(str(publication_id).encode(), published_list)
+        with Session(engine) as db, db.begin():
+            self.assertEqual(db.execute(text("DELETE FROM publications WHERE id = ANY(:ids)"),
+                                        {"ids": other_drafts}).rowcount, len(other_drafts))
+        _, empty_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertEqual(json.loads(empty_list), {"items": [], "next_before": None})
+        call("GET", 404, path=history, cookie=given_cookie)
+        call("GET", 404, path=history + "/1", cookie=given_cookie)
+        create = {"slug": new_slug, "title": "  Новый материал  ", "category_id": str(category_id)}
+        _, categories = call("GET", 200, path="/api/public/v1/sites/logos/categories")
+        child = next(c for c in json.loads(categories)["items"] if c["id"] == str(category_id))
+        self.assertEqual(child["parent_id"], str(parent_id))
+        call("POST", 401, create, path=drafts)
+        call("POST", 403, create, path=drafts, cookie=given_cookie, source=None)
+        call("POST", 403, create, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
+        for invalid in [{"title": " "}, {"title": False}, {"slug": "bad/path"},
+                        {"slug": "UPPER"}, {"is_published": True}, {"title": "ф" * 256},
+                        {"category_id": True}, {"category_id": "not-a-uuid"}, {"category_id": str(uuid4())}]:
+            call("POST", 422, {**create, **invalid}, path=drafts, cookie=given_cookie)
+        call("POST", 413, {**create, "title": "x" * 4100}, path=drafts, cookie=given_cookie)
+        call("POST", 409, {**create, "slug": "stable-fixture"}, path=drafts, cookie=given_cookie)
+        _, created = call("POST", 201, create, path=drafts, cookie=given_cookie)
+        fresh = json.loads(created)
+        self.assertEqual(set(fresh), {"publication_id", "version"})
+        self.assertEqual(fresh["version"], 0)
+        new_draft = f"{drafts}/{fresh['publication_id']}"
+        call("POST", 409, {**create, "title": "Не перезаписывать", "category_id": None},
+             path=drafts, cookie=given_cookie)
+        _, fresh_state = call("GET", 200, path=new_draft, cookie=given_cookie)
+        self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": ""})
+        preview = new_draft + "?view=preview"
+        call("GET", 401, path=preview)
+        call("GET", 403, path=preview, cookie=given_cookie, source="https://elsewhere.test")
+        call("GET", 422, path=preview + "&view=preview", cookie=given_cookie)
+        call("GET", 422, path=new_draft + "?view=other", cookie=given_cookie)
+        preview_headers, empty_preview = call("GET", 200, path=preview, cookie=given_cookie)
+        self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": ""})
+        _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
+        self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
+                         [fresh["publication_id"]])
+        fresh_public = f"/api/public/v1/sites/logos/publications/{new_slug}"
+        call("GET", 404, path=fresh_public)
+        call("POST", 422, {"expected_version": 0}, path=new_draft + "/publish", cookie=given_cookie)
+        passive_prose = '<h2>Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+        navigation_source = (
+            '<h3 id="chapter" class="ignored">Глава</h3><h3 id="chapter">Повтор</h3>'
+            '<p><a href="#chapter">К главе</a> <a href="/catalog/history/second" target="_blank">Другая статья</a>'
+            ' <a href="https://elsewhere.test/">Внешняя</a> <a href="/editor">Не статья</a>'
+            ' <a href="/catalog/history/second?draft=true">С параметрами</a>'
+            ' <a href="/catalog/history/second" href="#chapter">Два адреса</a></p>'
+        )
+        navigation_reading = (
+            '<h3 id="logos-section-chapter">Глава</h3><h3>Повтор</h3>'
+            '<p><a href="#logos-section-chapter">К главе</a> <a href="/catalog/history/second">Другая статья</a>'
+            ' Внешняя Не статья С параметрами Два адреса</p>'
+        )
+        flow_rows = '<li><strong>Первый</strong><p>Текст &amp; детали</p></li><li><strong>Второй</strong></li>'
+        block_html = ('<table data-logos-block="table"><thead><tr><th>Этап</th></tr></thead>'
+                      '<tbody><tr><td>Разбор</td></tr></tbody></table>'
+                      '<blockquote data-logos-block="callout"><strong>Важно</strong><p>Деталь</p></blockquote>')
+        source_markup = ('<h2 class="editor-only">Проверка</h2><p>Текст &amp; <em>выделение</em>.</p>'
+                         '<ol data-logos-block="flow" class="not-public">' + flow_rows + '</ol>'
+                         '<ol data-logos-block="other"><li>Обычный список</li></ol>'
+                         + block_html.replace('<th>', '<th class="private-style">') + navigation_source)
+        _, saved_new = call("PUT", 200, {"expected_version": 0, "title": "Новый материал",
+                                        "content": source_markup}, path=new_draft, cookie=given_cookie)
+        self.assertEqual(json.loads(saved_new)["version"], 1)
+        _, saved_preview = call("GET", 200, path=preview, cookie=given_cookie, source=None, fetch_site="same-origin")
+        passive = json.loads(saved_preview)
+        self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал",
+                                   "html": passive_prose + '<ol data-logos-block="flow" role="list">'
+                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html + navigation_reading})
+        call("GET", 404, path=fresh_public)
+        with Session(engine) as db:
+            row = db.execute(text("""
+                SELECT count(*), bool_or(is_published), max(published_at), max(draft_version)
+                FROM publications WHERE slug=:slug
+            """), {"slug": new_slug}).one()
+            self.assertEqual(tuple(row), (1, False, None, 1))
+            self.assertEqual(db.execute(text("SELECT category_id FROM publications WHERE slug=:slug"),
+                                        {"slug": new_slug}).scalar_one(), category_id)
+        call("POST", 200, {"expected_version": 1}, path=new_draft + "/publish", cookie=given_cookie)
+        _, assigned_public = call("GET", 200, path=fresh_public)
+        self.assertEqual(json.loads(assigned_public)["item"]["category"], child)
+        self.assertEqual(json.loads(assigned_public)["item"]["content"], passive["html"])
+        call("GET", 404, path=preview, cookie=given_cookie)
+
+        _, attached = call("POST", 201, {**create, "slug": attachment_slug}, path=drafts, cookie=given_cookie)
+        attached_uid = json.loads(attached)["publication_id"]
+        with_media = f"{drafts}/{attached_uid}"
+        with_media_preview = with_media + "?view=preview"
+        with_media_public = f"/api/public/v1/sites/logos/publications/{attachment_slug}"
+        attach_publish = with_media + "/publish"
+        saved_id = upload_ids[0]
+        marker = f'<img data-logos-editor-image="{saved_id}" alt="Файл &quot;А&quot; &amp; Б" src="/ignored.png">'
+        caption = '<figcaption>Рис. 2. Подпись &lt;2&gt; &amp; примечание.</figcaption>'
+        figure = '<figure title="Служебное название">' + marker + caption + '</figure>'
+        linked = {"expected_version": 0, "title": "С картинкой", "content": "<p>Текст</p>" + figure}
+        for invalid in (
+            marker.replace(str(saved_id), str(media_ids[0])),
+            marker.replace(str(saved_id), str(media_ids[-1])),
+            marker.replace(str(saved_id), str(uuid4())),
+            marker.replace(str(saved_id), "not-a-uuid"),
+            f'<img data-logos-editor-image="{saved_id}">',
+            marker * 49,
+        ):
+            call("PUT", 422, {**linked, "content": invalid}, path=with_media, cookie=given_cookie)
+        call("PUT", 403, linked, path=with_media, cookie=given_cookie, source="https://elsewhere.test")
+        call("PUT", 401, linked, path=with_media)
+        _, linked_response = call("PUT", 200, linked, path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(linked_response)["version"], 1)
+        call("PUT", 409, linked, path=with_media, cookie=given_cookie)
+        call("GET", 401, path=with_media_preview)
+        preview_headers, private_html = call("GET", 200, path=with_media_preview, cookie=given_cookie,
+                                             source=None, fetch_site="same-origin")
+        self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertEqual(json.loads(private_html)["html"], '<p>Текст</p><figure>' +
+                         f'<img src="/api/editor/media/{saved_id}/preview" alt="Файл &quot;А&quot; &amp; Б" loading="lazy">' +
+                         caption + '</figure>')
+        call("GET", 200, path=f"{media}/{saved_id}/preview", cookie=given_cookie,
+             source=None, fetch_site="same-origin")
+        _, block_pub = call("POST", 422, {"expected_version": 1},
+                            path=attach_publish, cookie=given_cookie)
+        self.assertIn("Подтвердите публикацию иллюстраций".encode(), json.dumps(json.loads(block_pub),ensure_ascii=False).encode())
+        call("GET", 404, path=with_media_public)
+        _, revision = call("GET", 200, path=with_media + "/revisions/1", cookie=given_cookie)
+        self.assertEqual(json.loads(revision)["content"], "<p>Текст</p>" + figure)
+        # Одна версия сохраняет длинный UTF-8 текст и все вставки; история
+        # восстанавливается тем же versioned PUT, что используется в редакторе.
+        prefix = "<p>Начало</p>" + marker * 48 + "<p>"
+        remaining = 512 * 1024 - len((prefix + "</p>").encode("utf-8"))
+        long_content = prefix + "я" * (remaining // 2) + "x" * (remaining % 2) + "</p>"
+        self.assertEqual(len(long_content.encode("utf-8")), 512 * 1024)
+        _, large = call("PUT", 200, {**linked, "expected_version": 1, "content": long_content},
+                        path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(large)["version"], 2)
+        _, long_preview = call("GET", 200, path=with_media_preview, cookie=given_cookie)
+        self.assertEqual(json.loads(long_preview)["html"].count(f"/api/editor/media/{saved_id}/preview"), 48)
+        for rejected in (long_content + "x", marker * 49):
+            call("PUT", 422, {**linked, "expected_version": 2, "content": rejected},
+                 path=with_media, cookie=given_cookie)
+        _, kept = call("GET", 200, path=with_media, cookie=given_cookie)
+        self.assertEqual(kept, large)
+        _, removed = call("PUT", 200, {**linked, "expected_version": 2, "content": "<p>Текст</p>"},
+                          path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(removed)["version"], 3)
+        _, prior = call("GET", 200, path=with_media + "/revisions/2", cookie=given_cookie)
+        prior = json.loads(prior)
+        self.assertEqual(prior["content"], long_content)
+        _, restored = call("PUT", 200, {"expected_version": 3, "title": prior["title"], "content": prior["content"]},
+                           path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(restored)["version"], 4)
+        self.assertEqual(json.loads(restored)["content"], long_content)
+        call("GET", 404, path=with_media_public)
+        _, removed_again = call("PUT", 200, {**linked, "expected_version": 4, "content": "<p>Текст</p>"},
+                                path=with_media, cookie=given_cookie)
+        self.assertEqual(json.loads(removed_again)["version"], 5)
+        _, empty_image = call("GET", 200, path=with_media_preview, cookie=given_cookie)
+        self.assertEqual(json.loads(empty_image)["html"], "<p>Текст</p>")
+        call("POST", 200, {"expected_version": 5}, path=attach_publish, cookie=given_cookie)
+        _, visible = call("GET", 200, path=with_media_public)
+        self.assertEqual(json.loads(visible)["item"]["content"], "<p>Текст</p>")
+        call("GET", 404, path=f"/api/public/v1/sites/logos/media/{saved_id}")
+
+        with Session(engine) as db:
+            timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
+                                   {"id": publication_id}).scalar_one()
+        self.assertIsNotNone(timestamp)
+        call("POST", 404, reviewed, path=publish, cookie=given_cookie)
+        with Session(engine) as db:
+            same_time = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
+                                   {"id": publication_id}).scalar_one()
+            self.assertEqual(same_time, timestamp)
+            self.assertEqual(db.execute(text("""
+                SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
+            """), {"id": publication_id}).scalar_one(), 22)
+        call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
+        revoked, _ = call("DELETE", 204, cookie=given_cookie)
+        call("POST", 401, category_payload, path=category_path, cookie=given_cookie)
+        call("GET", 401, path=media, cookie=given_cookie)
+        call("POST", 401, path=media, cookie=given_cookie, raw=fixture_png, extra=upload)
+        call("GET", 401, path=media_probe, cookie=given_cookie)
+        call("GET", 401, path=preview, cookie=given_cookie)
+        self.assertIn("Max-Age=0", revoked["Set-Cookie"])
+        with Session(engine) as db, self.assertRaises(EditorAccessDenied):
+            resolve_editor(db, editor.value)
+        call("GET", 401, path=draft, cookie=given_cookie)
+        call("GET", 401, path=drafts, cookie=given_cookie)
+        call("GET", 401, path=history, cookie=given_cookie)
+        call("GET", 401, path=history + "/1", cookie=given_cookie)
+        call("POST", 401, reviewed, path=publish, cookie=given_cookie)
+        call("POST", 401, {**create, "slug": denied_slug}, path=drafts, cookie=given_cookie)
+        with Session(engine) as db:
+            self.assertEqual(db.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
+                                        {"slug": denied_slug}).scalar_one(), 0)
+        call("DELETE", 204, cookie=given_cookie)
+        for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
+            call("POST", 401, {"access_key": "test-key-not-issued"})
+        limited, _ = call("POST", 429, {"access_key": key})
+        self.assertGreater(int(limited["Retry-After"]), 0)
+        self.assertIsNone(limited["Set-Cookie"])
+        log = Path(os.environ["LOGOS_EDITOR_TEST_LOG"]).read_text()
+        self.assertNotIn(key, log)
+        self.assertNotIn(editor.value, log)

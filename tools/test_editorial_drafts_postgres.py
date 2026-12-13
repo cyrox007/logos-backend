@@ -820,6 +820,20 @@ class EditorHTTPContract(TestCase):
         _, parent_only = call("GET", 200, path=materials + "?" +
                               urlencode({**scope, "category_id": str(parent_id)}), cookie=given_cookie)
         self.assertEqual(json.loads(parent_only), {"items": [], "next_before": None})
+        exact_query = "?" + urlencode({"publication_id": ordered_ids[-1]})
+        call("GET", 401, path=materials + exact_query)
+        headers, exact = call("GET", 200, path=materials + exact_query, cookie=given_cookie)
+        self.assertIn("no-store", headers.get("Cache-Control", ""))
+        self.assertEqual(json.loads(exact), {"items": [material_drafts[-1]], "next_before": None})
+        _, exact_future = call("GET", 200, path=materials + "?publication_id=" + str(future_id),
+                               cookie=given_cookie)
+        self.assertEqual(json.loads(exact_future), {"items": [future], "next_before": None})
+        _, missing = call("GET", 200, path=materials + "?publication_id=" + str(uuid4()),
+                          cookie=given_cookie)
+        self.assertEqual(json.loads(missing), {"items": [], "next_before": None})
+        for suffix in ("?publication_id=bad", exact_query + "&status=all",
+                       exact_query + "&publication_id=" + ordered_ids[0]):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
         for suffix in ("?category_id=", "?category_id=bad",
                        f"?category_id={category_id}&category_id={parent_id}"):
             call("GET", 422, path=materials + suffix, cookie=given_cookie)

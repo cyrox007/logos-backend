@@ -5,15 +5,20 @@ import hashlib
 import re
 import secrets
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import Uuid, column, exists, func, insert, literal, select, table, update
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
+from sqlalchemy import Uuid, column, delete, exists, func, insert, literal, select, table, update
 from sqlalchemy.orm import Session
 
 EDITOR_SESSION_LIFETIME = timedelta(hours=8)
 _TOKEN = re.compile(r"logos_ed_[0-9a-f]{64}")
 _ACCESS_KEY = re.compile(r"logos_key_[0-9a-f]{64}")
-_GRANTS = table("editor_grants", column("user_uid", Uuid), column("access_key_digest"))
+_GRANTS = table(
+    "editor_grants", column("user_uid", Uuid), column("access_key_digest"),
+    column("login_name"), column("password_digest"),
+)
 _USERS = table("users", column("uid", Uuid), column("is_deleted"))
 _SESSIONS = table(
     "editor_sessions", column("token_digest"), column("user_uid", Uuid),
@@ -109,3 +114,125 @@ def login_with_editor_access_key(session: Session, access_key: str) -> str:
     if editor is None:
         raise denied
     return issue_after_verified_login(session, editor)
+
+
+_LOGIN = re.compile(r"[a-z0-9][a-z0-9_.-]{2,63}")
+_BROWSER = re.compile(r"[0-9a-f]{64}")
+_PASSWORDS = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+_DUMMY_PASSWORD_DIGEST = _PASSWORDS.hash(secrets.token_hex(32))
+QR_LIFETIME = timedelta(minutes=3)
+_QR = table(
+    "editor_qr_logins", column("request_id", Uuid), column("browser_digest"),
+    column("expires_at"), column("approved_session"),
+)
+
+
+def _lock_editor_grant(session, uid, *extra):
+    return session.execute(select(_GRANTS.c.user_uid).select_from(_eligible_grants()).where(
+        _GRANTS.c.user_uid == uid, _USERS.c.is_deleted.is_(False), *extra,
+    ).with_for_update(of=_GRANTS)).scalar_one_or_none()
+
+
+def set_editor_password(session: Session, uid: UUID, login: str, password: str) -> None:
+    """Операторская установка; не выдаёт допуск и не использует старый users.password."""
+    login = login.strip().lower()
+    if not _LOGIN.fullmatch(login) or not 12 <= len(password) <= 128:
+        raise ValueError("Логин: 3–64 латинских символа; пароль: 12–128 символов.")
+    if _lock_editor_grant(session, uid) is None:
+        raise EditorAccessDenied("Нет действующего допуска редактора")
+    session.execute(update(_GRANTS).where(_GRANTS.c.user_uid == uid).values(
+        login_name=login, password_digest=_PASSWORDS.hash(password),
+    ))
+    session.execute(update(_SESSIONS).where(
+        _SESSIONS.c.user_uid == uid, _SESSIONS.c.revoked_at.is_(None),
+    ).values(revoked_at=func.statement_timestamp()))
+
+
+def login_with_editor_password(session: Session, login, password) -> str:
+    denied = EditorAccessDenied("Неверный логин или пароль")
+    if not isinstance(login, str) or len(login) > 64 or not isinstance(password, str) or not 1 <= len(password) <= 128:
+        raise denied
+    login = login.strip().lower()
+    match = None
+    if _LOGIN.fullmatch(login):
+        match = session.execute(select(_GRANTS.c.user_uid, _GRANTS.c.password_digest)
+            .select_from(_eligible_grants()).where(_GRANTS.c.login_name == login,
+                                                  _USERS.c.is_deleted.is_(False))).one_or_none()
+    try:
+        _PASSWORDS.verify(match.password_digest if match else _DUMMY_PASSWORD_DIGEST, password)
+    except (InvalidHashError, VerificationError, UnicodeError):
+        raise denied from None
+    if not match or _lock_editor_grant(session, match.user_uid,
+            _GRANTS.c.login_name == login, _GRANTS.c.password_digest == match.password_digest) is None:
+        raise denied
+    return issue_after_verified_login(session, match.user_uid)
+
+
+def _browser_digest(secret):
+    if isinstance(secret, str) and _BROWSER.fullmatch(secret):
+        return hashlib.sha256(secret.encode("ascii")).hexdigest()
+    raise EditorAccessDenied("Запрос QR больше недоступен")
+
+
+def _active_qr(request_id):
+    return (_QR.c.request_id == request_id, _QR.c.expires_at > func.statement_timestamp())
+
+
+def qr_confirmation_code(request_id: UUID) -> str:
+    return f"{request_id.int % 1000000:06d}"
+
+
+def start_qr_login(session: Session, old_browser=None):
+    if isinstance(old_browser, str) and _BROWSER.fullmatch(old_browser):
+        session.execute(delete(_QR).where(_QR.c.browser_digest == _browser_digest(old_browser)))
+    session.execute(delete(_QR).where(_QR.c.expires_at <= func.statement_timestamp()))
+    request_id, secret = uuid4(), secrets.token_hex(32)
+    session.execute(insert(_QR).values(
+        request_id=request_id, browser_digest=_browser_digest(secret),
+        expires_at=func.statement_timestamp() + QR_LIFETIME,
+    ))
+    return request_id, secret
+
+
+def preview_qr_login(session: Session, request_id: UUID, token: str) -> str | None:
+    resolve_editor(session, token)
+    match = session.execute(select(_QR.c.request_id).where(
+        *_active_qr(request_id), _QR.c.approved_session.is_(None),
+    )).scalar_one_or_none()
+    return qr_confirmation_code(match) if match else None
+
+
+def approve_qr_login(session: Session, request_id: UUID, token: str) -> bool:
+    uid = resolve_editor(session, token)
+    if _lock_editor_grant(session, uid) is None:
+        raise EditorAccessDenied("Нет действующей редакционной сессии")
+    resolve_editor(session, token)
+    return session.execute(update(_QR).where(
+        *_active_qr(request_id), _QR.c.approved_session.is_(None),
+    ).values(approved_session=_digest(token)).returning(_QR.c.request_id)).scalar_one_or_none() is not None
+
+
+def finish_qr_login(session: Session, request_id: UUID, browser_secret: str):
+    filters = (*_active_qr(request_id), _QR.c.browser_digest == _browser_digest(browser_secret))
+    qr = session.execute(select(_QR.c.approved_session).where(*filters)).one_or_none()
+    if qr is None:
+        return "gone", None
+    if qr.approved_session is None:
+        return "pending", None
+
+    s = _SESSIONS
+    valid_approval = (s.c.token_digest == qr.approved_session, s.c.revoked_at.is_(None),
+                      s.c.expires_at > func.statement_timestamp())
+    uid = session.execute(select(s.c.user_uid).where(*valid_approval)).scalar_one_or_none()
+    if uid is None or _lock_editor_grant(session, uid) is None:
+        return "gone", None
+    # Recheck after acquiring the grant; password reset also locks this grant.
+    approval = session.execute(select(s.c.user_uid).where(
+        *valid_approval, s.c.user_uid == uid,
+    ).with_for_update()).scalar_one_or_none()
+    if approval is None:
+        return "gone", None
+    used = session.execute(delete(_QR).where(
+        *filters, _QR.c.approved_session == qr.approved_session,
+    ).returning(_QR.c.request_id)).scalar_one_or_none()
+    return ("signed_in", issue_after_verified_login(session, uid)) if used else ("gone", None)

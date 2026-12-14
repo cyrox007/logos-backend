@@ -20,3 +20,5 @@ SQLAlchemy==2.0.29
 starlette==0.36.3
 typing_extensions==4.10.0
 uvicorn==0.29.0
+argon2-cffi==25.1.0
+qrcode==8.2

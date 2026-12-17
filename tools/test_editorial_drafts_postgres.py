@@ -20,6 +20,8 @@ from components.editorial_drafts import (
 from components.auth.editor_sessions import (
     EditorAccessDenied, issue_after_verified_login, login_with_editor_access_key,
     resolve_editor, revoke_editor_session, rotate_editor_access_key,
+    approve_qr_login, finish_qr_login, login_with_editor_password, preview_qr_login,
+    set_editor_password, start_qr_login,
 )
 
 _DSN = os.getenv("LOGOS_EDITOR_TEST_DSN")
@@ -101,6 +103,60 @@ class DraftContract(TestCase):
                     VALUES(:id,:slug,'Исходный заголовок','Исходный текст','article',:published,now())
                 """), {"id": publication_id, "slug": str(publication_id), "published": published})
         self.addCleanup(self.remove_fixtures)
+
+    def test_editor_password_is_explicit_and_reset_revokes_sessions(self):
+        password = "isolated-test-password"
+        login = f"editor-{self.user.hex}"
+        with Session(self.engine) as db, db.begin():
+            with self.assertRaises(EditorAccessDenied):
+                set_editor_password(db, self.user, login, password)
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:id)"), {"id": self.user})
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_password(db, login, "fixture-only")
+            set_editor_password(db, self.user, login, password)
+            stored = db.execute(text("SELECT password_digest FROM editor_grants WHERE user_uid=:u"),
+                                {"u": self.user}).scalar_one()
+            self.assertTrue(stored.startswith("$argon2id$"))
+            self.assertNotIn(password, stored)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_password(db, login, "different-phrase")
+            logged_in_token = login_with_editor_password(db, login.upper(), password)
+            self.assertEqual(resolve_editor(db, logged_in_token), self.user)
+            set_editor_password(db, self.user, login, "different-phrase")
+            with self.assertRaises(EditorAccessDenied):
+                resolve_editor(db, logged_in_token)
+            with self.assertRaises(EditorAccessDenied):
+                login_with_editor_password(db, login, password)
+            self.assertEqual(resolve_editor(db, login_with_editor_password(db, login, "different-phrase")),
+                             self.user)
+
+    def test_editor_qr_requires_phone_and_creator_and_consumes_once(self):
+        with Session(self.engine) as db, db.begin():
+            db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:id)"), {"id": self.user})
+            phone_token = issue_after_verified_login(db, self.user)
+            request_id, browser = start_qr_login(db)
+            second_id, second_browser = start_qr_login(db)
+            expired_id, expired_browser = start_qr_login(db)
+            db.execute(text("UPDATE editor_qr_logins SET expires_at=now()-interval '1 second' WHERE request_id=:id"),
+                       {"id": expired_id})
+            self.assertEqual(finish_qr_login(db, expired_id, expired_browser), ("gone", None))
+            self.assertEqual(finish_qr_login(db, request_id, browser), ("pending", None))
+            self.assertEqual(finish_qr_login(db, request_id, second_browser), ("gone", None))
+            with self.assertRaises(EditorAccessDenied):
+                approve_qr_login(db, request_id, None)
+            self.assertRegex(preview_qr_login(db, request_id, phone_token), r"^[0-9]{6}$")
+            self.assertTrue(approve_qr_login(db, request_id, phone_token))
+            self.assertFalse(approve_qr_login(db, request_id, phone_token))
+            result, new_token = finish_qr_login(db, request_id, browser)
+            self.assertEqual(result, "signed_in")
+            self.assertNotEqual(new_token, phone_token)
+            self.assertEqual(resolve_editor(db, new_token), self.user)
+            self.assertEqual(finish_qr_login(db, request_id, browser), ("gone", None))
+            self.assertTrue(approve_qr_login(db, second_id, phone_token))
+            revoke_editor_session(db, phone_token)
+            self.assertEqual(finish_qr_login(db, second_id, second_browser), ("gone", None))
+            db.execute(text("DELETE FROM editor_qr_logins WHERE request_id = ANY(:ids)"),
+                       {"ids": [request_id, second_id, expired_id]})
 
     def remove_fixtures(self):
         with self.engine.begin() as conn:
@@ -1076,7 +1132,41 @@ class EditorHTTPContract(TestCase):
             self.assertEqual(db.execute(text("SELECT count(*) FROM publications WHERE slug=:slug"),
                                         {"slug": denied_slug}).scalar_one(), 0)
         call("DELETE", 204, cookie=given_cookie)
-        for _ in range(5):  # Всего восемь однотипных запросов с этого адреса.
+        # Пароль и QR работают поверх той же сессии, ключ остаётся резервом.
+        credentials = {"login": f"editor-{uid.hex}", "password": "stand-only-test-passphrase"}
+        with Session(engine) as db, db.begin():
+            set_editor_password(db, uid, credentials["login"], credentials["password"])
+        password_path = "/api/editor/session/password"
+        call("POST", 401, {**credentials, "password": "incorrect"}, path=password_path)
+        phone_headers, _ = call("POST", 204, credentials, path=password_path)
+        phone_cookie = SimpleCookie(phone_headers["Set-Cookie"])["__Secure-logos-editor"]
+        phone = f"{phone_cookie.key}={phone_cookie.value}"
+        qr_path = "/api/editor/session/qr"
+        qr_headers, raw_qr = call("POST", 201, {}, path=qr_path)
+        qr = json.loads(raw_qr)
+        payload = {"id": qr["id"]}
+        browser_cookie = SimpleCookie(qr_headers["Set-Cookie"])["__Secure-logos-qr"]
+        self.assertTrue(browser_cookie["secure"] and browser_cookie["httponly"])
+        self.assertEqual(browser_cookie["path"], qr_path)
+        self.assertEqual(browser_cookie["samesite"].lower(), "strict")
+        self.assertEqual(browser_cookie["max-age"], "180")
+        self.assertNotIn(browser_cookie.value, str(qr))
+        self.assertTrue(qr["image"].startswith("data:image/svg+xml;base64,"))
+        browser = f"{browser_cookie.key}={browser_cookie.value}"
+        call("POST", 202, payload, path=qr_path + "/finish", cookie=browser)
+        call("POST", 401, payload, path=qr_path + "/approve")
+        call("POST", 403, payload, path=qr_path + "/approve", cookie=phone, source="https://outside.invalid")
+        _, preview_data = call("POST", 200, payload, path=qr_path + "/preview", cookie=phone)
+        self.assertEqual(json.loads(preview_data), {"code": qr["code"]})
+        call("POST", 204, payload, path=qr_path + "/approve", cookie=phone)
+        call("POST", 401, payload, path=qr_path + "/finish", cookie=phone)
+        finished, _ = call("POST", 204, payload, path=qr_path + "/finish", cookie=browser)
+        desktop = SimpleCookie("; ".join(finished.get_all("Set-Cookie")))["__Secure-logos-editor"]
+        self.assertNotEqual(desktop.value, phone_cookie.value)
+        with Session(engine) as db:
+            self.assertEqual(resolve_editor(db, desktop.value), uid)
+        call("POST", 410, payload, path=qr_path + "/finish", cookie=browser)
+        for _ in range(3):  # Всего восемь запросов входа с этого адреса, два из них по паролю.
             call("POST", 401, {"access_key": "test-key-not-issued"})
         limited, _ = call("POST", 429, {"access_key": key})
         self.assertGreater(int(limited["Retry-After"]), 0)
@@ -1084,3 +1174,5 @@ class EditorHTTPContract(TestCase):
         log = Path(os.environ["LOGOS_EDITOR_TEST_LOG"]).read_text()
         self.assertNotIn(key, log)
         self.assertNotIn(editor.value, log)
+        self.assertNotIn(credentials["password"], log)
+        self.assertNotIn(browser_cookie.value, log)

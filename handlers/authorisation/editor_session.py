@@ -1,10 +1,14 @@
 """HTTP-граница редакторской сессии, отдельно от прежней авторизации."""
 
+from base64 import b64encode
 import json
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID
+
+import qrcode
+from qrcode.image.svg import SvgPathFillImage
 
 from anyio import CapacityLimiter, WouldBlock, fail_after
 from fastapi import APIRouter, Request, Response
@@ -16,6 +20,13 @@ from starlette.requests import ClientDisconnect
 from components.auth.editor_sessions import (
     EDITOR_SESSION_LIFETIME,
     EditorAccessDenied,
+    QR_LIFETIME,
+    approve_qr_login,
+    finish_qr_login,
+    login_with_editor_password,
+    preview_qr_login,
+    qr_confirmation_code,
+    start_qr_login,
     login_with_editor_access_key,
     resolve_editor,
     revoke_editor_session,
@@ -32,6 +43,8 @@ from database import Database
 
 _COOKIE = "__Secure-logos-editor"
 _COOKIE_PATH = "/api/editor"
+_QR_PATH = _COOKIE_PATH + "/session/qr"
+_QR_COOKIE = "__Secure-logos-qr"
 _MAX_BODY = 256
 _MAX_DRAFT_BODY = 1600 * 1024
 _MAX_CREATE_DRAFT_BODY = 4096
@@ -78,9 +91,35 @@ def _origin_parts(origin):
     return None
 
 
-def _login(access_key):
+def _login(payload):
     with Database.connect_database(editor=True) as db, db.begin():
-        return login_with_editor_access_key(db, access_key)
+        if "access_key" in payload:
+            return login_with_editor_access_key(db, payload["access_key"])
+        return login_with_editor_password(db, payload["login"], payload["password"])
+
+
+def _qr_operation(func, *args):
+    with Database.connect_database(editor=True) as db, db.begin():
+        return func(db, *args)
+
+
+def _new_qr(origin, old_browser):
+    with Database.connect_database(editor=True) as db, db.begin():
+        request_id, secret = start_qr_login(db, old_browser)
+    # Фрагмент не попадает в HTTP-запросы. Секрет браузера в QR не передаётся.
+    url = f"{origin}/editor#qr={request_id}"
+    qr = qrcode.QRCode(box_size=8, border=4, image_factory=SvgPathFillImage)
+    qr.add_data(url)
+    svg = qr.make_image().to_string()
+    return {"id": str(request_id), "code": qr_confirmation_code(request_id),
+            "seconds": int(QR_LIFETIME.total_seconds()),
+            "image": "data:image/svg+xml;base64," + b64encode(svg).decode("ascii")}, secret
+
+
+def _editor_cookie(response, token):
+    response.set_cookie(_COOKIE, token, max_age=int(EDITOR_SESSION_LIFETIME.total_seconds()),
+                        path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
+    return response
 
 
 def _logout(token):
@@ -227,6 +266,8 @@ def build_router(origin):
 
     router = APIRouter(prefix=_COOKIE_PATH, include_in_schema=False)
     budget = _LoginBudget()
+    qr_budget = _LoginBudget()
+    login_slots = CapacityLimiter(2)
     upload_slots = CapacityLimiter(2)
 
     def allowed(request, *, same_origin_read=False):
@@ -238,28 +279,106 @@ def build_router(origin):
             and request.headers.getlist("sec-fetch-site") == ["same-origin"]
         )
 
-    @router.post("/session")
-    async def open_session(request: Request):
+    async def login_response(request, fields, limit):
         if not allowed(request):
             return _error(403, "Вход редактора доступен только на сайте Логоса")
         delay = budget.retry_after(request.client.host if request.client else "")
         if delay is not None:
             return _error(429, "Слишком много попыток. Попробуйте позже", **{"Retry-After": str(delay)})
-        payload, error = await _read_json(request, _MAX_BODY)
+        payload, error = await _read_json(request, limit)
         if error is not None:
             return error
-        if not isinstance(payload, dict) or set(payload) != {"access_key"}:
-            return _error(400, "Укажите только ключ редактора")
+        if not isinstance(payload, dict) or set(payload) != fields:
+            return _error(400, "Укажите логин и пароль или ключ редактора")
         try:
-            token = await run_in_threadpool(_login, payload["access_key"])
+            login_slots.acquire_nowait()
+        except WouldBlock:
+            return _error(429, "Слишком много попыток. Попробуйте позже", **{"Retry-After": "2"})
+        try:
+            token = await run_in_threadpool(_login, payload)
         except EditorAccessDenied:
-            return _error(401, "Недействительный ключ редактора")
+            return _error(401, "Неверные данные для входа")
         except SQLAlchemyError:
             return _error(503, "Вход редактора временно недоступен")
+        finally:
+            login_slots.release()
+        return _editor_cookie(Response(status_code=204, headers=_PRIVATE_HEADERS), token)
 
-        response = Response(status_code=204, headers=_PRIVATE_HEADERS)
-        response.set_cookie(_COOKIE, token, max_age=int(EDITOR_SESSION_LIFETIME.total_seconds()),
-                            path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
+    @router.post("/session")
+    async def open_session(request: Request):
+        return await login_response(request, {"access_key"}, _MAX_BODY)
+
+    @router.post("/session/password")
+    async def open_password_session(request: Request):
+        return await login_response(request, {"login", "password"}, 2048)
+
+    @router.post("/session/qr")
+    async def create_qr(request: Request):
+        if not allowed(request):
+            return _error(403, "Вход доступен только на сайте Логоса")
+        delay = qr_budget.retry_after(request.client.host if request.client else "")
+        if delay is not None:
+            return _error(429, "Слишком много запросов", **{"Retry-After": str(delay)})
+        try:
+            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE))
+        except SQLAlchemyError:
+            return _error(503, "Вход редактора временно недоступен")
+        response = JSONResponse(payload, status_code=201, headers=_PRIVATE_HEADERS)
+        response.set_cookie(_QR_COOKIE, secret, max_age=int(QR_LIFETIME.total_seconds()),
+                            path=_QR_PATH, secure=True, httponly=True, samesite="strict")
+        return response
+
+    async def qr_request(request, operation, credential):
+        if not allowed(request):
+            return _error(403, "Вход доступен только на сайте Логоса"), None
+        payload, error = await _read_json(request, _MAX_BODY)
+        if error is not None:
+            return error, None
+        try:
+            if not isinstance(payload, dict) or set(payload) != {"id"} or not isinstance(payload["id"], str):
+                raise ValueError
+            request_id = UUID(payload["id"])
+            if str(request_id) != payload["id"]:
+                raise ValueError
+        except ValueError:
+            return _error(400, "Некорректный запрос входа"), None
+
+        try:
+            result = await run_in_threadpool(_qr_operation, operation, request_id, request.cookies.get(credential))
+        except EditorAccessDenied:
+            return _error(401, "Нет действующей сессии или запроса входа"), None
+        except SQLAlchemyError:
+            return _error(503, "Вход редактора временно недоступен"), None
+        return None, result
+
+    @router.post("/session/qr/preview")
+    async def preview_qr(request: Request):
+        error, code = await qr_request(request, preview_qr_login, _COOKIE)
+        if error is not None:
+            return error
+        if code is None:
+            return _error(410, "Запрос входа больше недоступен")
+        return JSONResponse({"code": code}, headers=_PRIVATE_HEADERS)
+
+    @router.post("/session/qr/approve")
+    async def approve_qr(request: Request):
+        error, approved = await qr_request(request, approve_qr_login, _COOKIE)
+        if error is not None:
+            return error
+        return Response(status_code=204, headers=_PRIVATE_HEADERS) if approved else _error(410, "Запрос входа больше недоступен")
+
+    @router.post("/session/qr/finish")
+    async def finish_qr(request: Request):
+        error, result = await qr_request(request, finish_qr_login, _QR_COOKIE)
+        if error is not None:
+            return error
+        status, token = result
+        if status == "pending":
+            return Response(status_code=202, headers=_PRIVATE_HEADERS)
+        if status == "gone":
+            return _error(410, "Запрос входа больше недоступен")
+        response = _editor_cookie(Response(status_code=204, headers=_PRIVATE_HEADERS), token)
+        response.delete_cookie(_QR_COOKIE, path=_QR_PATH, secure=True, httponly=True, samesite="strict")
         return response
 
     @router.delete("/session")

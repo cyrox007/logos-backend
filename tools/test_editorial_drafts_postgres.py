@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from components.editorial_drafts import (
     CategoryLimitReached, DraftConflict, DraftNotFound, PublicationSlugTaken, create_draft, create_editor_category,
-    publish_draft, read_draft, save_draft,
+    publish_draft, read_draft, save_draft, publication_lifecycle, list_published_revisions,
     render_draft_html, render_reading_html,
 )
 from components.auth.editor_sessions import (
@@ -99,9 +99,10 @@ class DraftContract(TestCase):
             """), {"uid": self.user, "phone": str(self.user), "email": f"{self.user}@example.test"})
             for publication_id, published in [(self.draft_id, False), (self.published_id, True)]:
                 conn.execute(text("""
-                    INSERT INTO publications(id,slug,title,content,source_type,is_published,published_at)
-                    VALUES(:id,:slug,'Исходный заголовок','Исходный текст','article',:published,now())
+                    INSERT INTO publications(id,slug,title,content,source_type,is_published,published_at,published_version)
+                    VALUES(:id,:slug,'Исходный заголовок','Исходный текст','article',:published,now(),CASE WHEN :published THEN 0 ELSE NULL END)
                 """), {"id": publication_id, "slug": str(publication_id), "published": published})
+            conn.execute(text("INSERT INTO publication_published_revisions(publication_id,version,title,content,published_at) SELECT id,0,title,content,published_at FROM publications WHERE id=:id"),{"id":self.published_id})
         self.addCleanup(self.remove_fixtures)
 
     def test_editor_password_is_explicit_and_reset_revokes_sessions(self):
@@ -268,11 +269,15 @@ class DraftContract(TestCase):
 
     def test_published_missing_and_invalid_rejected(self):
         with Session(self.engine) as session, session.begin():
-            for publication_id in (self.published_id, uuid4()):
-                with self.assertRaises(DraftNotFound):
-                    read_draft(session, publication_id)
-                with self.assertRaises(DraftNotFound):
-                    self.save(session, 0, publication_id=publication_id)
+            self.assertEqual(read_draft(session, self.published_id).status, "published")
+            edited=self.save(session, 0, title="Новая рабочая версия", publication_id=self.published_id)
+            self.assertEqual((edited.version, edited.published_version), (1,0))
+            self.assertEqual(session.execute(text("SELECT title FROM publications WHERE id=:id"),{"id":self.published_id}).scalar_one(),"Исходный заголовок")
+            missing=uuid4()
+            with self.assertRaises(DraftNotFound):
+                read_draft(session, missing)
+            with self.assertRaises(DraftNotFound):
+                self.save(session, 0, publication_id=missing)
             for version, title, content in [(True, "Заголовок", ""), (0, " ", ""), (0, "Тема", "ю" * (256 * 1024 + 1))]:
                 with self.assertRaises(ValueError):
                     self.save(session, version, title, content)
@@ -370,8 +375,9 @@ class DraftContract(TestCase):
                 SELECT published_at FROM publications WHERE id=:id
             """), {"id": self.draft_id}).scalar_one()
             self.assertIsNotNone(published_at)
-            with self.assertRaises(DraftNotFound):
+            with self.assertRaises(DraftConflict):
                 publish_draft(session, self.draft_id, expected_version=2, editor_token=token)
+            self.assertEqual(publish_draft(session, self.draft_id, expected_version=2, expected_state_version=1, editor_token=token).published_version,2)
             self.assertEqual(session.execute(text("""
                 SELECT published_at FROM publications WHERE id=:id
             """), {"id": self.draft_id}).scalar_one(), published_at)
@@ -561,7 +567,8 @@ class EditorHTTPContract(TestCase):
                              {"ids": [publication_id, future_id, *other_drafts]})
                 conn.execute(text("DELETE FROM publications WHERE slug IN (:new, :denied, :attachment)"),
                              {"new": new_slug, "denied": denied_slug, "attachment": attachment_slug})
-                conn.execute(text("DELETE FROM categories WHERE slug=:slug"), {"slug": created_category_slug})
+                conn.execute(text("DELETE FROM category_slug_aliases WHERE slug=:slug"), {"slug": created_category_slug})
+                conn.execute(text("DELETE FROM categories WHERE slug IN (:slug,:new)"), {"slug": created_category_slug, "new": created_category_slug + "-new"})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": category_id})
                 conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": parent_id})
                 conn.execute(text("DELETE FROM users WHERE uid=:id"), {"id": uid})
@@ -620,7 +627,7 @@ class EditorHTTPContract(TestCase):
         call("GET", 403, path=draft, cookie=given_cookie, source=None)
         _, initial = call("GET", 200, path=draft, cookie=given_cookie, source=None, fetch_site="same-origin")
         self.assertEqual(json.loads(initial), {"publication_id": str(publication_id), "version": 0,
-                                              "title": "Черновик", "content": "Начальный текст"})
+                                              "title": "Черновик", "content": "Начальный текст", "published_version":None, "state_version":0, "status":"draft", "category_id":None, "metadata":None})
         category_path = "/api/editor/categories"
         category_payload = {"slug": created_category_slug, "title": "  Новая рубрика  ", "parent_id": str(parent_id)}
         call("POST", 401, category_payload, path=category_path)
@@ -640,6 +647,24 @@ class EditorHTTPContract(TestCase):
                                if row["slug"] == created_category_slug)
         self.assertEqual({key: public_category[key] for key in created_category}, created_category)
         call("DELETE", 405, path=category_path, cookie=given_cookie)
+        category_route = category_path + "/" + created_category["id"]
+        _, registry = call("GET", 200, path=category_path, cookie=given_cookie)
+        row = next(item for item in json.loads(registry)["items"] if item["id"] == created_category["id"])
+        change = {"slug": created_category_slug + "-new", "title": "Переименована",
+                  "parent_id": str(parent_id), "description": "Сведения",
+                  "seo_title": "Рубрика", "seo_description": "Описание",
+                  "is_visible": False, "sort_order": 42, "expected_version": row["category_version"]}
+        call("PUT", 401, change, path=category_route)
+        call("PUT", 200, change, path=category_route, cookie=given_cookie)
+        call("PUT", 409, change, path=category_route, cookie=given_cookie)
+        call("POST", 409, category_payload, path=category_path, cookie=given_cookie)
+        _, visible_categories = call("GET", 200, path="/api/public/v1/sites/logos/categories")
+        self.assertNotIn(change["slug"], [item["slug"] for item in json.loads(visible_categories)["items"]])
+        call("DELETE", 409, {"expected_version": 1}, path=category_route, cookie=given_cookie)
+        call("PUT", 422, {**change, "expected_version":1, "parent_id":created_category["id"]}, path=category_route,cookie=given_cookie)
+        call("PUT", 200, {**change, "expected_version":1, "is_visible":True}, path=category_route,cookie=given_cookie)
+        _, renamed_category = call("GET",200,path="/api/public/v1/sites/logos/categories/"+created_category_slug)
+        self.assertEqual(json.loads(renamed_category)["item"]["slug"],change["slug"])
         drafts = "/api/editor/drafts"
         call("GET", 401, path=drafts)
         call("GET", 403, path=drafts, cookie=given_cookie, source="https://elsewhere.test")
@@ -674,6 +699,7 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(page["items"][0], {
             "id": str(media_ids[-1]), "name": "Иллюстрация.png", "mime_type": "image/png", "size_bytes": 12,
             "alt_text": "Описание", "is_public": False, "created_at": "2026-01-01T00:00:00+00:00",
+            "rights_holder": None, "source_note": None, "metadata_version": 0,
         })
         _, last = call("GET", 200, path=f"{media}?{urlencode({'before': page['next_before']})}",
                        cookie=given_cookie)
@@ -783,7 +809,7 @@ class EditorHTTPContract(TestCase):
         call("PUT", 413, {**update, "content": "a" * (1600 * 1024)}, path=draft, cookie=given_cookie)
         _, saved = call("PUT", 200, update, path=draft, cookie=given_cookie)
         self.assertEqual(json.loads(saved), {"publication_id": str(publication_id), "version": 1,
-                                            "title": update["title"], "content": update["content"]})
+                                            "title": update["title"], "content": update["content"], "published_version":None, "state_version":0, "status":"draft", "category_id":None, "metadata":None})
         _, conflict = call("PUT", 409, {**update, "title": "Устаревшая вкладка"}, path=draft,
                            cookie=given_cookie)
         self.assertEqual(json.loads(conflict)["current_version"], 1)
@@ -857,10 +883,10 @@ class EditorHTTPContract(TestCase):
         material_drafts = first_drafts["items"] + json.loads(material_second)["items"]
         self.assertEqual([row["publication_id"] for row in material_drafts], ordered_ids)
         for row in material_drafts:
-            self.assertEqual(set(row), {"publication_id", "title", "version", "updated_at", "status", "slug", "category_slug"})
+            self.assertEqual(set(row), {"publication_id", "title", "version", "updated_at", "status", "slug", "category_slug", "published_version", "state_version"})
             self.assertEqual((row["status"], row["slug"], row["category_slug"]), ("draft", None, None))
         with engine.begin() as conn:
-            conn.execute(text("UPDATE publications SET category_id=:category WHERE id = ANY(:ids)"),
+            conn.execute(text("UPDATE publications SET category_id=:category,draft_category_id=:category WHERE id = ANY(:ids)"),
                          {"category": category_id, "ids": other_drafts})
         scope = {"status": "draft", "category_id": str(category_id)}
         _, scoped = call("GET", 200, path=materials + "?" + urlencode(scope), cookie=given_cookie)
@@ -906,7 +932,7 @@ class EditorHTTPContract(TestCase):
         self.assertIsNone(json.loads(older)["next_before"])
         _, detail = call("GET", 200, path=history + "/1", cookie=given_cookie)
         old = json.loads(detail)
-        self.assertEqual(set(old), {"publication_id", "version", "title", "content", "created_at"})
+        self.assertEqual(set(old), {"publication_id", "version", "title", "content", "created_at", "metadata"})
         self.assertEqual((old["version"], old["title"], old["content"]),
                          (1, update["title"], update["content"]))
         for suffix in ["?before=0", "?before=2147483648", "?before=1&before=2", "?other=1", "/0", "/x"]:
@@ -929,11 +955,12 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(json.loads(stale)["current_version"], 22)
         call("GET", 404, path=public)
         _, published = call("POST", 200, reviewed, path=publish, cookie=given_cookie)
-        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 22})
+        self.assertEqual(json.loads(published), {"publication_id": str(publication_id), "version": 22, "published_version":22, "state_version":1, "status":"published", "category_id":None, "metadata":None})
         _, public_data = call("GET", 200, path=public)
         public_item = json.loads(public_data)["item"]
         self.assertEqual((public_item["title"], public_item["content"]), (persisted.title, persisted.content))
-        call("GET", 404, path=draft, cookie=given_cookie)
+        _, reopened = call("GET", 200, path=draft, cookie=given_cookie)
+        self.assertEqual(json.loads(reopened)["published_version"],22)
         _, published_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertNotIn(str(publication_id).encode(), published_list)
         with Session(engine) as db, db.begin():
@@ -941,8 +968,8 @@ class EditorHTTPContract(TestCase):
                                         {"ids": other_drafts}).rowcount, len(other_drafts))
         _, empty_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertEqual(json.loads(empty_list), {"items": [], "next_before": None})
-        call("GET", 404, path=history, cookie=given_cookie)
-        call("GET", 404, path=history + "/1", cookie=given_cookie)
+        call("GET", 200, path=history, cookie=given_cookie)
+        call("GET", 200, path=history + "/1", cookie=given_cookie)
         create = {"slug": new_slug, "title": "  Новый материал  ", "category_id": str(category_id)}
         _, categories = call("GET", 200, path="/api/public/v1/sites/logos/categories")
         child = next(c for c in json.loads(categories)["items"] if c["id"] == str(category_id))
@@ -964,7 +991,7 @@ class EditorHTTPContract(TestCase):
         call("POST", 409, {**create, "title": "Не перезаписывать", "category_id": None},
              path=drafts, cookie=given_cookie)
         _, fresh_state = call("GET", 200, path=new_draft, cookie=given_cookie)
-        self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": ""})
+        self.assertEqual(json.loads(fresh_state), {**fresh, "title": "Новый материал", "content": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None})
         preview = new_draft + "?view=preview"
         call("GET", 401, path=preview)
         call("GET", 403, path=preview, cookie=given_cookie, source="https://elsewhere.test")
@@ -972,7 +999,7 @@ class EditorHTTPContract(TestCase):
         call("GET", 422, path=new_draft + "?view=other", cookie=given_cookie)
         preview_headers, empty_preview = call("GET", 200, path=preview, cookie=given_cookie)
         self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
-        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": ""})
+        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None})
         _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
                          [fresh["publication_id"]])
@@ -1005,7 +1032,7 @@ class EditorHTTPContract(TestCase):
         self.assertEqual(json.loads(saved_new)["version"], 1)
         _, saved_preview = call("GET", 200, path=preview, cookie=given_cookie, source=None, fetch_site="same-origin")
         passive = json.loads(saved_preview)
-        self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал",
+        self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None,
                                    "html": passive_prose + '<ol data-logos-block="flow" role="list">'
                                            + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html + navigation_reading})
         call("GET", 404, path=fresh_public)
@@ -1021,7 +1048,7 @@ class EditorHTTPContract(TestCase):
         _, assigned_public = call("GET", 200, path=fresh_public)
         self.assertEqual(json.loads(assigned_public)["item"]["category"], child)
         self.assertEqual(json.loads(assigned_public)["item"]["content"], passive["html"])
-        call("GET", 404, path=preview, cookie=given_cookie)
+        call("GET", 200, path=preview, cookie=given_cookie)
 
         _, attached = call("POST", 201, {**create, "slug": attachment_slug}, path=drafts, cookie=given_cookie)
         attached_uid = json.loads(attached)["publication_id"]
@@ -1104,7 +1131,8 @@ class EditorHTTPContract(TestCase):
             timestamp = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
                                    {"id": publication_id}).scalar_one()
         self.assertIsNotNone(timestamp)
-        call("POST", 404, reviewed, path=publish, cookie=given_cookie)
+        call("POST", 409, reviewed, path=publish, cookie=given_cookie)
+        call("POST", 200, {**reviewed,"expected_state_version":1}, path=publish, cookie=given_cookie)
         with Session(engine) as db:
             same_time = db.execute(text("SELECT published_at FROM publications WHERE id=:id"),
                                    {"id": publication_id}).scalar_one()
@@ -1112,6 +1140,52 @@ class EditorHTTPContract(TestCase):
             self.assertEqual(db.execute(text("""
                 SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id
             """), {"id": publication_id}).scalar_one(), 22)
+        # Public v22 remains unchanged while v23 is drafted. State mutations carry both versions.
+        lifecycle = draft + "/lifecycle"
+        _, changed = call("PUT", 200, {"expected_version":22,"title":"Редакция 23","content":"<p>Новый текст</p>"}, path=draft,cookie=given_cookie)
+        self.assertEqual((json.loads(changed)["version"],json.loads(changed)["published_version"]),(23,22))
+        _, still_public = call("GET",200,path=public)
+        self.assertEqual(json.loads(still_public)["item"]["title"],persisted.title)
+        call("POST",409,{"expected_version":23,"expected_state_version":0},path=publish,cookie=given_cookie)
+        call("POST",200,{"expected_version":23,"expected_state_version":1},path=publish,cookie=given_cookie)
+        _, now_public = call("GET",200,path=public)
+        self.assertEqual(json.loads(now_public)["item"]["title"],"Редакция 23")
+        _, ledger = call("GET",200,path=draft+"/published-revisions",cookie=given_cookie)
+        self.assertEqual([x["version"] for x in json.loads(ledger)["items"]],[23,22])
+        withdraw={"operation":"withdraw","expected_version":23,"expected_state_version":2}
+        call("POST",401,withdraw,path=lifecycle)
+        call("POST",403,withdraw,path=lifecycle,cookie=given_cookie,source="https://elsewhere.test")
+        call("POST",200,withdraw,path=lifecycle,cookie=given_cookie)
+        call("GET",404,path=public)
+        call("POST",409,withdraw,path=lifecycle,cookie=given_cookie)
+        call("POST",200,{"operation":"archive","expected_version":23,"expected_state_version":3},path=lifecycle,cookie=given_cookie)
+        call("PUT",422,{"expected_version":23,"title":"Нельзя изменить архив","content":"Текст"},path=draft,cookie=given_cookie)
+        call("POST",200,{"operation":"unarchive","expected_version":23,"expected_state_version":4},path=lifecycle,cookie=given_cookie)
+        _, restored_draft=call("POST",200,{"operation":"restore_version","expected_version":23,"expected_state_version":5,"version":22},path=lifecycle,cookie=given_cookie)
+        self.assertEqual((json.loads(restored_draft)["version"],json.loads(restored_draft)["title"]),(24,persisted.title))
+        call("GET",404,path=public)
+        call("POST",200,{"expected_version":24,"expected_state_version":5},path=publish,cookie=given_cookie)
+        _, restored_public=call("GET",200,path=public)
+        self.assertEqual(json.loads(restored_public)["item"]["title"],persisted.title)
+        # Move the working version to a category without changing the existing public URL or rubric until publish.
+        _, category_draft = call("POST",200,{"operation":"category","expected_version":24,"expected_state_version":6,"category_id":str(category_id)},path=lifecycle,cookie=given_cookie)
+        self.assertEqual((json.loads(category_draft)["version"],json.loads(category_draft)["category_id"]),(25,str(category_id)))
+        _, old_public = call("GET",200,path=public)
+        self.assertIsNone(json.loads(old_public)["item"]["category"])
+        call("POST",200,{"expected_version":25,"expected_state_version":6},path=publish,cookie=given_cookie)
+        _, new_public = call("GET",200,path=public)
+        self.assertEqual(json.loads(new_public)["item"]["category"]["id"],str(category_id))
+        # Search is database-wide and excludes newer private revisions.
+        public_search = "/api/public/v1/sites/logos/publications?"
+        _, search_rows = call("GET",200,path=public_search+urlencode({"q":"Fixture only","limit":100}))
+        self.assertIn("stable-fixture",[item["slug"] for item in json.loads(search_rows)["items"]])
+        call("PUT",200,{"expected_version":25,"title":"Закрытоматериал","content":"<p>Исключительный поиск</p>"},path=draft,cookie=given_cookie)
+        _, private_search = call("GET",200,path=public_search+urlencode({"q":"Закрытоматериал"}))
+        self.assertEqual(json.loads(private_search)["pagination"]["total"],0)
+        call("GET",400,path=public_search+urlencode({"q":"x "*100}))
+        # Unclassified materials remain available through the all-publications API.
+        _, all_page=call("GET",200,path="/api/public/v1/sites/logos/publications?limit=100")
+        self.assertIn("stable-fixture",[item["slug"] for item in json.loads(all_page)["items"]])
         call("DELETE", 403, source="https://elsewhere.test", cookie=given_cookie)
         revoked, _ = call("DELETE", 204, cookie=given_cookie)
         call("POST", 401, category_payload, path=category_path, cookie=given_cookie)

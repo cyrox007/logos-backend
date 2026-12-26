@@ -35,6 +35,7 @@ class User(Database.Base):
     register_date = Column(DateTime, nullable=False)
     verified_date = Column(DateTime, nullable=True)
     is_deleted = Column(BOOLEAN, nullable=False)
+    editor_only = Column(BOOLEAN, nullable=False, server_default="false")
 
     def __repr__(self):
         return f"User {self.uid}"

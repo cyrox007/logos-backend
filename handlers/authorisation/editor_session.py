@@ -14,7 +14,10 @@ from anyio import CapacityLimiter, WouldBlock, fail_after
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from components.auth.editor_permissions import require_editor_permission, EditorPermissionDenied
+from components.auth import editor_admin
+from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
 from components.auth.editor_sessions import (
@@ -35,10 +38,14 @@ from components.editorial_drafts import (
     CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
     PublicationSlugTaken, create_draft, create_editor_category, list_draft_revisions,
     list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
+    publication_lifecycle, list_published_revisions,
 )
 from components.editorial_media import (
     MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, read_editor_image, store_editor_image,
+    update_metadata, media_usage, delete_unused_media, read_private_pdf, MediaInUse, MediaVersionConflict, change_category_cover,
 )
+from components.editorial_metadata import MAX_METADATA_BYTES, REGISTRIES, RegistryConflict, list_registry, write_registry
+from components.editorial_workflow import WorkflowConflict, read_workflow, change_workflow
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -161,61 +168,103 @@ def _publication_id(value):
 
 def _draft(token, publication_id, payload=None, *, preview=False):
     with Database.connect_database(editor=True) as db, db.begin():
-        editor_uid = resolve_editor(db, token)
         uid = _publication_id(publication_id)
+        context = require_editor_permission(db, token, "read" if payload is None else "write", uid)
+        editor_uid = context.uid
         if payload is None:
             current = read_draft(db, uid)
             return (current, render_draft_html(db, current.content)) if preview else current
+        if context.own_only and not _draft_image_ids(payload["content"]) <= _draft_image_ids(read_draft(db, uid).content):
+            raise EditorPermissionDenied("Добавление закрытых изображений недоступно автору")
+        if "cover_asset_id" in payload:
+            require_editor_permission(db, token, "media_write", uid)
         result = save_draft(db, uid, editor_uid=editor_uid, **payload)
         # Операция могла ждать освобождения строки; при отзыве откатываем запись.
         resolve_editor(db, token)
         return result
 
 
+def _registry(token, kind, before=None, payload=None, identifier=None):
+    with Database.connect_database(editor=True) as db, db.begin():
+        require_editor_permission(db, token, "read" if payload is None else "category")
+        result = list_registry(db, kind, before) if payload is None else write_registry(db, kind, payload, identifier)
+        resolve_editor(db, token)
+        return result
+
+
 def _publish(token, publication_id, payload):
     with Database.connect_database(editor=True) as db, db.begin():
+        require_editor_permission(db, token, "publish", _publication_id(publication_id))
         return publish_draft(db, _publication_id(publication_id),
                              expected_version=payload["expected_version"], editor_token=token,
-                             include_images=payload.get("include_images", False))
+                             include_images=payload.get("include_images", False), expected_state_version=payload.get("expected_state_version"))
+
+
+def _lifecycle(token, publication_id, payload):
+    with Database.connect_database(editor=True) as db, db.begin():
+        require_editor_permission(db, token, "write" if payload["operation"] == "metadata" else "publish", _publication_id(publication_id))
+        return publication_lifecycle(db, _publication_id(publication_id), editor_token=token, **payload)
+
+
+def _workflow(token, publication_id, payload=None):
+    with Database.connect_database(editor=True) as db, db.begin():
+        uid = _publication_id(publication_id)
+        return read_workflow(db, uid, token) if payload is None else change_workflow(db, uid, token, **payload)
+
+
+def _published_history(token, publication_id, before):
+    with Database.connect_database(editor=True) as db, db.begin():
+        require_editor_permission(db, token, "read", _publication_id(publication_id))
+        return list_published_revisions(db, _publication_id(publication_id), before)
 
 
 def _create_draft(token, payload):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
-        result = create_draft(db, **payload)
+        context = require_editor_permission(db, token, "create")
+        result = create_draft(db, owner_uid=context.uid, **payload)
         resolve_editor(db, token)
         return result
 
 
 def _create_category(token, payload):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
+        require_editor_permission(db, token, "category")
         result = create_editor_category(db, **payload)
+        resolve_editor(db, token)
+        return result
+
+
+def _manage_category(token, raw_id=None, payload=None, *, remove=False):
+    from components.editorial_categories import list_categories, change_category
+    with Database.connect_database(editor=True) as db, db.begin():
+        require_editor_permission(db, token, "category")
+        result = list_categories(db) if raw_id is None else change_category(db, raw_id, payload, remove=remove)
         resolve_editor(db, token)
         return result
 
 
 def _list_drafts(token, before, status=None, category=None, publication_id=None):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
-        result = (list_editor_drafts(db, before=before) if status is None
+        context = require_editor_permission(db, token, "read", publication_id)
+        owner = context.uid if context.own_only else None
+        result = (list_editor_drafts(db, before=before, owner_uid=owner) if status is None
                   else list_editor_materials(db, before=before, status=status, category_id=category,
-                                             publication_id=publication_id))
+                                             publication_id=publication_id, owner_uid=owner))
         resolve_editor(db, token)
         return result
 
 
-def _list_media(token, before):
+def _list_media(token, before, query=""):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
-        result = list_editor_media(db, before=before)
+        require_editor_permission(db, token, "media_read")
+        result = list_editor_media(db, before=before, query=query)
         resolve_editor(db, token)
         return result
 
 
 def _preview_media(token, raw_id):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
+        require_editor_permission(db, token, "media_read")
         try:
             asset_id = UUID(raw_id)
         except ValueError:
@@ -229,13 +278,13 @@ def _preview_media(token, raw_id):
 
 def _require_media_editor(token):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
+        require_editor_permission(db, token, "media_write")
 
 
 def _save_media(token, raw, mime, filename):
     image = prepare_editor_image(raw, mime, filename)
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
+        require_editor_permission(db, token, "media_write")
         result = store_editor_image(db, image)
         resolve_editor(db, token)
         return result
@@ -243,8 +292,8 @@ def _save_media(token, raw, mime, filename):
 
 def _history(token, publication_id, *, before=None, version=None):
     with Database.connect_database(editor=True) as db, db.begin():
-        resolve_editor(db, token)
         uid = _publication_id(publication_id)
+        require_editor_permission(db, token, "read", uid)
 
         def parse(value):
             if not (len(value) <= 10 and value.isascii() and value.isdecimal()):
@@ -406,6 +455,8 @@ def build_router(origin):
                 result, html = await run_in_threadpool(_draft, token, publication_id, preview=True)
             else:
                 result = await run_in_threadpool(_draft, token, publication_id, payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except DraftNotFound:
@@ -413,6 +464,8 @@ def build_router(origin):
         except DraftConflict as exc:
             return JSONResponse({"detail": str(exc), "current_version": exc.current_version},
                                 status_code=409, headers=_PRIVATE_HEADERS)
+        except WorkflowConflict as exc:
+            return _error(409, str(exc))
         except (DraftImageInvalid, PrivateDraftImages) as error:
             return _error(422, str(error))
         except ValueError:
@@ -420,7 +473,10 @@ def build_router(origin):
                           else "Проверьте версию, название и размер текста")
         except SQLAlchemyError:
             return _error(503, "Черновики временно недоступны")
-        value = {"publication_id": str(result.publication_id), "version": result.version}
+        value = {"publication_id": str(result.publication_id), "version": result.version,
+                 "published_version": result.published_version, "state_version": result.state_version, "status": result.status, "category_id": str(result.category_id) if result.category_id else None, "metadata": result.metadata}
+        if result.cover_asset_id is not None:
+            value["cover_asset_id"] = str(result.cover_asset_id)
         if preview:
             value.update(title=result.title, html=html)
             return JSONResponse(value, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
@@ -440,11 +496,15 @@ def build_router(origin):
             return _error(422, "Для списка черновиков допустим только один параметр before")
         try:
             result = await run_in_threadpool(_list_drafts, token, query[0][1] if query else None)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except ValueError:
             return _error(422, "Некорректный курсор списка черновиков")
-        except (DraftNotFound, SQLAlchemyError):
+        except DraftNotFound:
+            return _error(404, "Материал не найден")
+        except SQLAlchemyError:
             return _error(503, "Черновики временно недоступны")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
 
@@ -477,11 +537,15 @@ def build_router(origin):
                 _list_drafts, token, params.get("before"), params.get("status", "all"),
                 parsed_category, parsed_publication,
             )
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except ValueError:
             return _error(422, "Проверьте материал, рубрику, статус или курсор списка")
-        except (DraftNotFound, SQLAlchemyError):
+        except DraftNotFound:
+            return _error(404, "Материал не найден")
+        except SQLAlchemyError:
             return _error(503, "Список материалов временно недоступен")
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
 
@@ -493,10 +557,13 @@ def build_router(origin):
         if not token:
             return _error(401, "Сессия редактора недействительна")
         query = request.query_params.multi_items()
-        if query and (len(query) != 1 or query[0][0] != "before"):
-            return _error(422, "Для списка медиа допустим только один параметр before")
+        params = dict(query)
+        if len(params) != len(query) or set(params) - {"before","q"}:
+            return _error(422, "Некорректные параметры медиатеки")
         try:
-            result = await run_in_threadpool(_list_media, token, query[0][1] if query else None)
+            result = await run_in_threadpool(_list_media, token, params.get("before"), params.get("q",""))
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except ValueError:
@@ -516,6 +583,8 @@ def build_router(origin):
             return _error(422, "Предпросмотр не принимает параметры")
         try:
             result = await run_in_threadpool(_preview_media, token, asset_id)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except SQLAlchemyError:
@@ -536,8 +605,8 @@ def build_router(origin):
         if not token:
             return _error(401, "Сессия редактора недействительна")
         mime = request.headers.get("content-type", "").strip().lower()
-        if mime not in {"image/png", "image/jpeg"} or request.headers.get("content-encoding"):
-            return _error(415, "Допустимы только PNG и JPEG")
+        if mime not in {"image/png", "image/jpeg", "image/webp", "application/pdf"} or request.headers.get("content-encoding"):
+            return _error(415, "Допустимы PNG, JPEG, WebP и PDF")
         names = request.headers.getlist("x-logos-filename")
         if len(names) != 1 or request.query_params:
             return _error(422, "Передайте имя изображения в X-Logos-Filename")
@@ -551,6 +620,8 @@ def build_router(origin):
             if error is not None:
                 return error
             result = await run_in_threadpool(_save_media, token, raw, mime, names[0])
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except MediaLibraryFull:
@@ -563,6 +634,155 @@ def build_router(origin):
             upload_slots.release()
         return JSONResponse(result, status_code=201,
                             headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
+
+    async def site_configuration(request, kind, slug=None):
+        from components.site_settings import (read_settings, write_settings, list_info_pages, read_info_page, write_info_page, change_logo, SettingsConflict)
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Настройки доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload = None
+        if request.method != "GET":
+            payload, error = await _read_json(request, 96 * 1024)
+            if error is not None:
+                return error
+        def perform():
+            with Database.connect_database(editor=True) as db, db.begin():
+                require_editor_permission(db, token, "users")
+                if kind == "logo":
+                    require_editor_permission(db, token, "media_write")
+                    return change_logo(db,payload)
+                if kind == "settings":
+                    return read_settings(db) if payload is None else write_settings(db,payload)
+                if payload is not None:
+                    return {"item":write_info_page(db,payload)}
+                return {"item":read_info_page(db,slug,public=False)} if slug else {"items":list_info_pages(db)}
+        try:
+            result = await run_in_threadpool(perform)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except SettingsConflict as error:
+            return _error(409,str(error))
+        except ValueError:
+            return _error(422, "Проверьте данные настроек")
+        except SQLAlchemyError:
+            return _error(503, "Не удалось выполнить операцию")
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
+    @router.get("/settings")
+    @router.put("/settings")
+    async def editor_settings(request: Request):
+        return await site_configuration(request,"settings")
+
+    @router.put("/settings/logo")
+    async def editor_logo(request: Request):
+        return await site_configuration(request,"logo")
+
+    @router.get("/pages")
+    @router.put("/pages")
+    async def editor_pages(request: Request):
+        return await site_configuration(request,"pages")
+
+    @router.get("/pages/{slug}")
+    async def editor_page(request: Request, slug: str):
+        return await site_configuration(request,"pages",slug)
+
+    @router.get("/categories")
+    async def get_categories(request: Request):
+        from components.editorial_categories import CategoryConflict
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Рубрики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        try:
+            result = await run_in_threadpool(_manage_category, token)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except CategoryConflict as error:
+            return _error(409, str(error))
+        except SQLAlchemyError:
+            return _error(503, "Не удалось загрузить рубрики")
+        return JSONResponse({"items": result}, headers=_PRIVATE_HEADERS)
+
+    @router.put("/categories/{raw_id}")
+    @router.delete("/categories/{raw_id}")
+    async def manage_category(request: Request, raw_id: str):
+        from components.editorial_categories import CategoryConflict
+        if not allowed(request):
+            return _error(403, "Рубрики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, 32 * 1024)
+        if error is not None:
+            return error
+        try:
+            result = await run_in_threadpool(_manage_category, token, raw_id, payload, remove=request.method == "DELETE")
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except CategoryConflict as error:
+            return _error(409, str(error))
+        except ValueError:
+            return _error(422, "Проверьте данные рубрики")
+        except SQLAlchemyError:
+            return _error(503, "Не удалось изменить рубрику")
+        return JSONResponse({"item": result}, headers=_PRIVATE_HEADERS)
+
+    async def registry_response(request, kind, identifier=None):
+        if kind not in REGISTRIES:
+            return _error(404, "Справочник не найден")
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Справочник доступен только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        payload = None
+        if request.method == 'GET':
+            if query and (len(query) != 1 or query[0][0] != 'before'):
+                return _error(422, "Некорректный курсор")
+        else:
+            if query:
+                return _error(422, "Некорректные параметры")
+            payload, error = await _read_json(request, 32 * 1024)
+            if error is not None:
+                return error
+            if not isinstance(payload, dict):
+                return _error(422, "Некорректная запись")
+        try:
+            item = await run_in_threadpool(_registry, token, kind, query[0][1] if query else None, payload, identifier)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except RegistryConflict as exc:
+            return _error(409, str(exc))
+        except ValueError:
+            return _error(422, "Проверьте поля справочника")
+        except SQLAlchemyError:
+            return _error(503, "Справочник временно недоступен")
+        return JSONResponse(item, status_code=201 if request.method == 'POST' else 200, headers=_PRIVATE_HEADERS)
+
+    @router.get("/registry/{kind}")
+    async def get_registry(request: Request, kind: str):
+        return await registry_response(request, kind)
+
+    @router.post("/registry/{kind}")
+    async def post_registry(request: Request, kind: str):
+        return await registry_response(request, kind)
+
+    @router.put("/registry/{kind}/{identifier}")
+    async def put_registry(request: Request, kind: str, identifier: str):
+        return await registry_response(request, kind, identifier)
+
 
     @router.post("/categories")
     async def post_category(request: Request):
@@ -579,6 +799,8 @@ def build_router(origin):
             return _error(422, "Укажите название, адрес и при необходимости родительскую рубрику")
         try:
             result = await run_in_threadpool(_create_category, token, payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except CategorySlugTaken:
@@ -608,6 +830,8 @@ def build_router(origin):
             return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
         try:
             result = await run_in_threadpool(_create_draft, token, payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except PublicationSlugTaken:
@@ -642,6 +866,8 @@ def build_router(origin):
         try:
             result = await run_in_threadpool(_history, token, publication_id,
                                              before=query[0][1] if query else None, version=version)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except DraftNotFound:
@@ -669,7 +895,7 @@ def build_router(origin):
         payload, error = await _read_json(request, _MAX_DRAFT_BODY)
         if error is not None:
             return error
-        if not isinstance(payload, dict) or set(payload) != {"expected_version", "title", "content"}:
+        if not isinstance(payload, dict) or not {"expected_version", "title", "content"} <= payload.keys() <= {"expected_version", "title", "content", "restore_metadata_version", "cover_asset_id"}:
             return _error(422, "Нужны версия, название и текст черновика")
         return await draft_response(request, publication_id, payload)
 
@@ -683,9 +909,291 @@ def build_router(origin):
         if error is not None:
             return error
         if (not isinstance(payload, dict) or "expected_version" not in payload
-                or set(payload) - {"expected_version", "include_images"}
+                or set(payload) - {"expected_version", "include_images", "expected_state_version"}
                 or type(payload.get("include_images", False)) is not bool):
             return _error(422, "Укажите проверенную версию и подтвердите иллюстрации отдельно")
         return await draft_response(request, publication_id, payload, publish=True)
+
+    @router.post("/drafts/{publication_id}/lifecycle")
+    async def change_lifecycle(request: Request, publication_id: str):
+        if not allowed(request):
+            return _error(403, "Управление публикацией доступно только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, MAX_METADATA_BYTES)
+        if error is not None:
+            return error
+        required = {"operation", "expected_version", "expected_state_version"}
+        if not isinstance(payload, dict) or not required <= payload.keys() <= required | {"version", "category_id", "metadata"}:
+            return _error(422, "Укажите операцию и обе проверенные версии")
+        if payload["operation"] not in ("withdraw", "archive", "unarchive", "restore_version", "category", "metadata") or ("version" in payload) != (payload["operation"] == "restore_version") or ("category_id" in payload) != (payload["operation"] == "category") or ("metadata" in payload) != (payload["operation"] == "metadata"):
+            return _error(422, "Некорректная операция")
+        try:
+            result = await run_in_threadpool(_lifecycle, token, publication_id, payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftNotFound:
+            return _error(404, "Материал или версия не найдены")
+        except DraftConflict as exc:
+            return JSONResponse({"detail": str(exc), "current_version": exc.current_version}, status_code=409, headers=_PRIVATE_HEADERS)
+        except ValueError:
+            return _error(422, "Операция недоступна для текущего состояния")
+        except SQLAlchemyError:
+            return _error(503, "Не удалось изменить состояние материала")
+        return JSONResponse({"publication_id": str(result.publication_id), "version": result.version,
+                             "title":result.title, "content":result.content, "published_version":result.published_version,
+                             "state_version":result.state_version, "status":result.status, "category_id": str(result.category_id) if result.category_id else None, "metadata": result.metadata, "cover_asset_id":str(result.cover_asset_id) if result.cover_asset_id else None}, headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/workflow")
+    @router.post("/drafts/{publication_id}/workflow")
+    async def workflow(request: Request, publication_id: str):
+        if not allowed(request, same_origin_read=request.method=="GET"):
+            return _error(403, "Редакционная проверка доступна только на сайте Логоса")
+        token=request.cookies.get(_COOKIE)
+        if not token:return _error(401, "Сессия редактора недействительна")
+        payload=None
+        if request.method=="POST":
+            payload,error=await _read_json(request,4096)
+            if error is not None:return error
+            required={"operation","expected_version","expected_state_version","expected_workflow_version"}
+            if not isinstance(payload,dict) or not required<=payload.keys()<=required|{"note","scheduled_at","include_images"}:
+                return _error(422, "Укажите проверенные версии и редакционное решение")
+            operation=payload["operation"]
+            if not isinstance(operation,str) or operation not in {"submit","approve","reject","withdraw","schedule"} or ("scheduled_at" in payload)!=(operation=="schedule") or ("include_images" in payload and operation not in {"approve","schedule"}):
+                return _error(422, "Некорректная операция")
+        elif request.query_params:
+            return _error(422, "Некорректные параметры")
+        try:
+            result=await run_in_threadpool(_workflow,token,publication_id,payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftNotFound:
+            return _error(404, "Материал не найден")
+        except WorkflowConflict as exc:
+            return _error(409,str(exc))
+        except (PrivateDraftImages,DraftImageInvalid,ValueError) as exc:
+            return _error(422,str(exc))
+        except SQLAlchemyError:
+            return _error(503, "Редакционная проверка временно недоступна")
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/published-revisions")
+    async def published_revisions(request: Request, publication_id: str):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "История доступна только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        query = request.query_params.multi_items()
+        if query and (len(query) != 1 or query[0][0] != "before"):
+            return _error(422, "Некорректный курсор")
+        try:
+            result = await run_in_threadpool(_published_history, token, publication_id, int(query[0][1]) if query else None)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftNotFound:
+            return _error(404, "Материал не найден")
+        except ValueError:
+            return _error(422, "Некорректный курсор")
+        except SQLAlchemyError:
+            return _error(503, "История недоступна")
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    def admin_call(token, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            return operation(db, token, *args)
+
+    async def admin_response(request, operation, *args, read=False):
+        if not allowed(request, same_origin_read=read):
+            return _error(403, "Доступно только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        try:
+            result = await run_in_threadpool(admin_call, token, operation, *args)
+            return JSONResponse(result, headers=_PRIVATE_HEADERS)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except LookupError:
+            return _error(404, "Запись не найдена")
+        except IntegrityError:
+            return _error(409, "Логин или допуск уже существует")
+        except (ValueError, KeyError, TypeError):
+            return _error(422, "Проверьте параметры операции")
+        except SQLAlchemyError:
+            return _error(503, "Операция временно недоступна")
+
+    def get_context(db, token):
+        context = require_editor_permission(db, token)
+        return {"uid": str(context.uid), "role": context.role, "permissions": context.permissions}
+
+    @router.get("/me")
+    async def get_editor_context(request: Request):
+        return await admin_response(request, get_context, read=True)
+
+    @router.get("/users")
+    async def get_editor_users(request: Request):
+        raw = request.query_params.get("before")
+        try:
+            before = UUID(raw) if raw else None
+        except ValueError:
+            return _error(422, "Некорректный курсор")
+        return await admin_response(request, editor_admin.list_users, before, read=True)
+
+    @router.post("/users")
+    async def create_editor_user(request: Request):
+        if not allowed(request):
+            return _error(403, "Доступно только на сайте Логоса")
+        payload, error = await _read_json(request, 4096)
+        if error is not None:
+            return error
+        required = {"role", "login", "password"}
+        if (not isinstance(payload, dict) or set(payload) not in (required | {"name"}, required | {"existing_uid"})
+                or not all(isinstance(value, str) for value in payload.values())):
+            return _error(422, "Проверьте параметры пользователя")
+        return await admin_response(request, editor_admin.create_user, payload)
+
+    @router.post("/users/{uid}")
+    async def change_editor_user(request: Request, uid: UUID):
+        if not allowed(request):
+            return _error(403, "Доступно только на сайте Логоса")
+        payload, error = await _read_json(request, 4096)
+        if error is not None:
+            return error
+        fields = {"role": {"role"}, "block": {"blocked"}, "password": {"login", "password"},
+                  "name": {"name"}, "revoke": set()}
+        action = payload.get("action") if isinstance(payload, dict) else None
+        if not isinstance(action, str) or action not in fields or set(payload) != fields[action] | {"action"}:
+            return _error(422, "Проверьте параметры операции")
+        return await admin_response(request, editor_admin.change_user, uid, payload)
+
+    @router.get("/users/{uid}/sessions")
+    async def get_editor_sessions(request: Request, uid: UUID):
+        return await admin_response(request, editor_admin.list_sessions, uid, read=True)
+
+    @router.delete("/users/{uid}/sessions/{sid}")
+    async def revoke_editor_user_session(request: Request, uid: UUID, sid: UUID):
+        return await admin_response(request, editor_admin.revoke_session, uid, sid)
+
+    @router.get("/audit")
+    async def get_editor_audit(request: Request):
+        raw = request.query_params.get("before")
+        if raw and (not raw.isascii() or not raw.isdecimal() or len(raw)>18):
+            return _error(422, "Некорректный курсор")
+        return await admin_response(request, editor_admin.list_audit, int(raw) if raw else None, read=True)
+
+    def media_call(token, action, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            require_editor_permission(db, token, action)
+            return operation(db, *args)
+
+    async def media_action(request, operation, *args, read=False):
+        if not allowed(request, same_origin_read=read):
+            return _error(403, "Доступно только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        try:
+            result = await run_in_threadpool(media_call, token, "media_read" if read else "media_write", operation, *args)
+            return JSONResponse(result, headers=_PRIVATE_HEADERS)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except (MediaInUse, MediaVersionConflict):
+            return _error(409, "Файл используется, изменён или отсутствует")
+        except (ValueError, KeyError, TypeError):
+            return _error(422, "Проверьте параметры операции")
+        except SQLAlchemyError:
+            return _error(503, "Медиатека временно недоступна")
+
+    @router.get("/media/{asset_id}/usage")
+    async def asset_usage(request: Request, asset_id: UUID):
+        return await media_action(request, media_usage, asset_id, read=True)
+
+    @router.put("/media/{asset_id}/metadata")
+    async def asset_metadata(request: Request, asset_id: UUID):
+        if not allowed(request):
+            return _error(403, "Доступно только на сайте Логоса")
+        payload, error = await _read_json(request, 4096)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict):
+            return _error(422, "Проверьте параметры")
+        return await media_action(request, update_metadata, asset_id, payload)
+
+    def remove_media(db, asset_id, version):
+        delete_unused_media(db, asset_id, version)
+        return {"deleted": True}
+
+    @router.delete("/media/{asset_id}/remove")
+    async def asset_delete(request: Request, asset_id: UUID):
+        if not allowed(request):
+            return _error(403, "Доступно только на сайте Логоса")
+        payload, error = await _read_json(request, 256)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict) or set(payload) != {"expected_version"}:
+            return _error(422, "Проверьте версию файла")
+        return await media_action(request, remove_media, asset_id, payload["expected_version"])
+
+    @router.get("/media/{asset_id}/download")
+    async def pdf_download(request: Request, asset_id: UUID):
+        if not allowed(request, same_origin_read=True):
+            return _error(403, "Доступно только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        try:
+            file = await run_in_threadpool(media_call, token, "media_read", read_private_pdf, asset_id)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except SQLAlchemyError:
+            return _error(503, "Медиатека временно недоступна")
+        if file is None:
+            return _error(404, "Документ не найден")
+        return Response(bytes(file), media_type="application/octet-stream", headers={
+            **_PRIVATE_HEADERS, "Content-Disposition": 'attachment; filename="document.pdf"',
+            "X-Robots-Tag": "noindex, nofollow", "Cross-Origin-Resource-Policy": "same-origin"})
+
+    @router.post("/categories/{category_id}/cover")
+    async def category_cover(request: Request, category_id: UUID):
+        from components.editorial_categories import CategoryConflict
+        if not allowed(request):
+            return _error(403, "Доступно только на сайте Логоса")
+        payload, error = await _read_json(request, 2048)
+        if error is not None:
+            return error
+        if not isinstance(payload, dict):
+            return _error(422, "Проверьте параметры")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        try:
+            result = await run_in_threadpool(media_call, token, "category", change_category_cover, category_id, payload)
+            return JSONResponse(result, headers=_PRIVATE_HEADERS)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except CategoryConflict:
+            return _error(409, "Рубрика изменена")
+        except LookupError:
+            return _error(404, "Рубрика не найдена")
+        except ValueError:
+            return _error(422, "Проверьте параметры обложки")
+        except SQLAlchemyError:
+            return _error(503, "Рубрика временно недоступна")
 
     return router

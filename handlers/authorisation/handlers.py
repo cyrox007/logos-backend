@@ -47,7 +47,7 @@ async def post_login(request: Request, response: Response, db_session = None):
     if data['login_type'] == 'phone':
         user = User.get_user_by_phone(db_session, data['login'])
 
-    if user is None:
+    if user is None or user.editor_only:
         return {
             "status": "bed",
             "error_type": "error_user",

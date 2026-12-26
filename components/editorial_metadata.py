@@ -1,4 +1,5 @@
 """Editor-only registry; publication snapshots never dereference mutable records."""
+import json
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -8,6 +9,9 @@ AUTHORS = table('editorial_authors', column('id', Uuid), column('name'), column(
 SOURCES = table('editorial_sources', column('id', Uuid), column('description'), column('url'), column('archive_reference'), column('version', Integer))
 REGISTRIES = {'authors': AUTHORS, 'sources': SOURCES}
 PAGE_SIZE = 50
+# Shared UTF-8 limit for serialized lifecycle metadata; raw HTTP envelope
+# is subject to the same limit, including escaping, keys and version fields.
+MAX_METADATA_BYTES = 256 * 1024
 
 
 def plain(value, limit, *, required=False):
@@ -107,6 +111,8 @@ def snapshot_metadata(session, payload, current=None, publication_id=None):
     required = {'author_ids','abstract','keywords','source_ids'}
     if not isinstance(payload, dict) or not required <= payload.keys() <= required | {'author_refresh','source_refresh','relationships'}:
         raise ValueError('Некорректные метаданные')
+    if len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')) > MAX_METADATA_BYTES:
+        raise ValueError('Превышен допустимый объём метаданных в UTF-8')
     keywords = payload['keywords']
     if not isinstance(keywords, list) or len(keywords) > 24:
         raise ValueError('Слишком много ключевых слов')

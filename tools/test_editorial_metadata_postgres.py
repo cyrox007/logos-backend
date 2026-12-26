@@ -54,7 +54,7 @@ class MetadataHTTPContract(TestCase):
             if auth and cookie: headers['Cookie']=cookie
             data=None
             if payload is not None:
-                data=json.dumps(payload).encode();headers['Content-Type']='application/json'
+                data=json.dumps(payload,ensure_ascii=False).encode();headers['Content-Type']='application/json'
             try:
                 result=urlopen(Request(_ORIGIN+path,method=method,data=data,headers=headers),context=context,timeout=5)
             except HTTPError as exc:
@@ -167,6 +167,21 @@ class MetadataHTTPContract(TestCase):
         self.assertEqual(call('GET',dictionary,200,auth=False)[0]['pagination']['total'],0)
         call('GET',article,404,auth=False)
         call('GET',public+'/authors/'+a['id'],404,auth=False)
+        # R03: maximum count and length of real Cyrillic dictionary entries,
+        # together with the other metadata fields, must fit the documented UTF-8 budget.
+        current=call('GET',draft,200)[0]
+        big_terms=[{'term':f'Термин {i:02d}', 'definition':'я'*2000} for i in range(24)]
+        big=payload|{'abstract':'я'*2000,'keywords':[f'Ключ {i:02d}'+'я'*72 for i in range(24)],
+                     'relationships':relationships|{'terms':big_terms}}
+        saved=metadata(current['version'],current['state_version'],big)
+        self.assertEqual(len(saved['metadata']['relationships']['terms']),24)
+        self.assertEqual(saved['metadata']['relationships']['terms'][-1]['definition'],'я'*2000)
+        persisted=call('GET',draft,200)[0]
+        self.assertEqual(persisted['metadata'],saved['metadata'])
+        self.assertEqual(persisted['version'],saved['version'])
+        too_big=big|{'relationships':relationships|{'terms':[{'term':'Тест','definition':'я'*150000}]}}
+        metadata(saved['version'],saved['state_version'],too_big,413)
+        self.assertEqual(call('GET',draft,200)[0],persisted)
 
     @staticmethod
     def _remove_fixture_target(engine, target_id):

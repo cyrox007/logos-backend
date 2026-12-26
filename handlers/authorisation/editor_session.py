@@ -44,7 +44,7 @@ from components.editorial_media import (
     MAX_IMAGE_BYTES, MediaLibraryFull, list_editor_media, prepare_editor_image, read_editor_image, store_editor_image,
     update_metadata, media_usage, delete_unused_media, read_private_pdf, MediaInUse, MediaVersionConflict, change_category_cover,
 )
-from components.editorial_metadata import REGISTRIES, RegistryConflict, list_registry, write_registry
+from components.editorial_metadata import MAX_METADATA_BYTES, REGISTRIES, RegistryConflict, list_registry, write_registry
 from components.editorial_workflow import WorkflowConflict, read_workflow, change_workflow
 from database import Database
 
@@ -921,7 +921,7 @@ def build_router(origin):
         token = request.cookies.get(_COOKIE)
         if not token:
             return _error(401, "Сессия редактора недействительна")
-        payload, error = await _read_json(request, 32 * 1024)
+        payload, error = await _read_json(request, MAX_METADATA_BYTES)
         if error is not None:
             return error
         required = {"operation", "expected_version", "expected_state_version"}

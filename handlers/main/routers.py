@@ -1,20 +1,30 @@
 from fastapi import FastAPI, APIRouter, status
 from handlers.main import handlers
+from components.publication_pdf import get_public_pdf
 
 
-def install(app: FastAPI):
+def install(app: FastAPI, *, frontend_hosted=False):
     router = APIRouter()
 
-    router.add_api_route(
-        '/',
-        methods=['GET'],
-        status_code=status.HTTP_200_OK,
-        endpoint=handlers.get_main_content
-    )
+    if not frontend_hosted:
+        router.add_api_route(
+            '/',
+            methods=['GET'],
+            status_code=status.HTTP_200_OK,
+            endpoint=handlers.get_main_content
+        )
+    router.add_api_route('/api/public/v1/sites/logos/settings', methods=['GET', 'HEAD'], endpoint=handlers.get_public_settings)
+    router.add_api_route('/api/public/v1/sites/logos/logo/{image_id}', methods=['GET', 'HEAD'], endpoint=handlers.get_public_logo)
+    router.add_api_route('/api/public/v1/sites/logos/pages/{slug}', methods=['GET', 'HEAD'], endpoint=handlers.get_public_info_page)
     router.add_api_route(
         '/api/public/v1/sites/logos/categories',
         methods=['GET', 'HEAD'],
         endpoint=handlers.get_public_categories,
+    )
+    router.add_api_route(
+        '/api/public/v1/sites/logos/categories/{slug}',
+        methods=['GET', 'HEAD'],
+        endpoint=handlers.get_public_category,
     )
     router.add_api_route(
         '/api/public/v1/sites/logos/bootstrap',
@@ -36,4 +46,12 @@ def install(app: FastAPI):
         methods=['GET', 'HEAD'],
         endpoint=handlers.get_public_publication_image,
     )
+    router.add_api_route(
+        "/api/public/v1/sites/logos/authors/{author_id}", methods=["GET", "HEAD"],
+        endpoint=handlers.get_public_author,
+    )
+    router.add_api_route('/api/public/v1/sites/logos/dictionary', methods=['GET', 'HEAD'], endpoint=handlers.get_public_dictionary)
+    router.add_api_route("/api/public/v1/sites/logos/categories/{category_id}/cover/{image_id}", methods=["GET","HEAD"], endpoint=handlers.get_public_category_cover)
+    router.add_api_route('/api/public/v1/sites/logos/publications/{slug}/pdf',
+                         methods=['GET'], endpoint=get_public_pdf)
     app.include_router(router)

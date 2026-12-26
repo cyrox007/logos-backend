@@ -17,7 +17,7 @@ _TOKEN = re.compile(r"logos_ed_[0-9a-f]{64}")
 _ACCESS_KEY = re.compile(r"logos_key_[0-9a-f]{64}")
 _GRANTS = table(
     "editor_grants", column("user_uid", Uuid), column("access_key_digest"),
-    column("login_name"), column("password_digest"),
+    column("login_name"), column("password_digest"), column("blocked"),
 )
 _USERS = table("users", column("uid", Uuid), column("is_deleted"))
 _SESSIONS = table(
@@ -37,7 +37,7 @@ def _digest(token: str) -> str:
 
 
 def _eligible_grants():
-    return _GRANTS.join(_USERS, _USERS.c.uid == _GRANTS.c.user_uid)
+    return _GRANTS.join(_USERS, (_USERS.c.uid == _GRANTS.c.user_uid) & _GRANTS.c.blocked.is_(False))
 
 
 def issue_after_verified_login(session: Session, verified_user_uid: UUID) -> str:
@@ -89,7 +89,7 @@ def rotate_editor_access_key(session: Session, user_uid: UUID) -> str:
     key = "logos_key_" + secrets.token_hex(32)
     digest = hashlib.sha256(key.encode("ascii")).hexdigest()
     editor = session.execute(update(_GRANTS).where(
-        _GRANTS.c.user_uid == user_uid,
+        _GRANTS.c.user_uid == user_uid, _GRANTS.c.blocked.is_(False),
         exists(select(1).where(_USERS.c.uid == user_uid, _USERS.c.is_deleted.is_(False))),
     ).values(access_key_digest=digest).returning(_GRANTS.c.user_uid)).scalar_one_or_none()
     if editor is None:

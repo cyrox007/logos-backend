@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,8 +29,12 @@ def create_app() -> FastAPI:
         expose_headers=["ETag", "X-JSInt-Public-API"]
     )
 
-    main_router.install(app)
+    frontend_dist = os.environ.get('LOGOS_FRONTEND_DIST', '').strip()
+    main_router.install(app, frontend_hosted=bool(frontend_dist))
     auth_router.install(app)
+    if frontend_dist:
+        from handlers.main.public_pages import install_public_pages
+        install_public_pages(app, frontend_dist, editor_enabled=(os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)))
     """ profile_router.install(app)
     event_router.install(app) """
     return app

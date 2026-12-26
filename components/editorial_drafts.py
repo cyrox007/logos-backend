@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, select, table, tuple_, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from components.editorial_metadata import snapshot_metadata
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
@@ -26,18 +27,28 @@ _READING_ANCHOR_PREFIX = "logos-section-"
 CATEGORY_LIMIT = 1000
 CATEGORY = table(
     "categories", column("id", Uuid), column("slug"), column("parent_id", Uuid),
-    column("title"), column("description"),
+    column("title"), column("description"), column("seo_title"), column("seo_description"),
+    column("is_visible"), column("sort_order", Integer), column("category_version", Integer),
 )
 _PUBLICATIONS = table(
     "publications", column("id", Uuid), column("is_published"),
     column("draft_version", Integer), column("title"), column("content"),
     column("published_at"), column("updated_at", DateTime(timezone=True)),
     column("slug"), column("source_type"), column("category_id", Uuid),
+    column("published_version", Integer), column("publication_state_version", Integer),
+    column("archived_at", DateTime(timezone=True)), column("draft_category_id", Uuid), column("owner_uid", Uuid), column("draft_cover_asset_id", Uuid), column("published_cover_asset_id", Uuid),
+    column("editorial_metadata", JSONB(none_as_null=True)), column("edition_published_at", DateTime(timezone=True)),
 )
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
     column("editor_uid", Uuid), column("title"), column("content"),
-    column("created_at", DateTime(timezone=True)),
+    column("created_at", DateTime(timezone=True)), column("cover_asset_id", Uuid), column("editorial_metadata", JSONB(none_as_null=True)),
+)
+
+_PUBLISHED_REVISIONS = table(
+    "publication_published_revisions", column("publication_id", Uuid), column("version", Integer),
+    column("title"), column("content"), column("category_id", Uuid), column("published_at", DateTime(timezone=True)),
+    column("editorial_metadata", JSONB(none_as_null=True)), column("cover_asset_id", Uuid),
 )
 
 
@@ -47,6 +58,12 @@ class Draft:
     version: int
     title: str
     content: str
+    published_version: int | None = None
+    state_version: int = 0
+    status: str = "draft"
+    category_id: UUID | None = None
+    metadata: dict | None = None
+    cover_asset_id: UUID | None = None
 
 
 class DraftNotFound(LookupError):
@@ -69,18 +86,20 @@ class DraftConflict(Exception):
 
 def _read(session: Session, publication_id: UUID, *, lock: bool) -> Draft:
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
-    q = select(pub.draft_version, pub.title, pub.content).where(
-        pub.id == publication_id, pub.is_published.is_(False),
-    )
+    q = select(pub.draft_version, pub.title, pub.content, pub.published_version,
+               pub.publication_state_version, pub.archived_at, pub.is_published, pub.draft_category_id, pub.editorial_metadata, pub.draft_cover_asset_id,
+               (pub.published_at <= func.now()).label("visible")).where(pub.id == publication_id)
     row = session.execute(q.with_for_update() if lock else q).one_or_none()
     if row is None:
         raise DraftNotFound("Черновик не найден")
-    version, title, content = row
+    version, title, content, published_version, state_version, archived_at, is_published, draft_category_id, metadata, cover_asset_id, visible = row
     if version != 0:
-        title, content = session.execute(select(rev.title, rev.content).where(
+        title, content, metadata = session.execute(select(rev.title, rev.content, rev.editorial_metadata).where(
             rev.publication_id == publication_id, rev.version == version,
         )).one()
-    return Draft(publication_id, version, title, content)
+    status = "archived" if archived_at is not None else ("published" if visible and is_published else
+              "pending" if is_published else "withdrawn" if published_version is not None else "draft")
+    return Draft(publication_id, version, title, content, published_version, state_version, status, draft_category_id, metadata, cover_asset_id)
 
 
 def read_draft(session: Session, publication_id: UUID) -> Draft:
@@ -102,32 +121,34 @@ def parse_editor_cursor(value):
         raise ValueError("Некорректный курсор") from None
 
 
-def list_editor_drafts(session: Session, *, before: str | None):
+def list_editor_drafts(session: Session, *, before: str | None, owner_uid=None):
     """Формат существующего списка черновиков сохраняется."""
-    return _editor_publication_list(session, before=before, status="draft", extended=False)
+    return _editor_publication_list(session, before=before, status="draft", extended=False, owner_uid=owner_uid)
 
 
 def list_editor_materials(
     session: Session, *, before: str | None, status: str, category_id: UUID | None = None,
-    publication_id: UUID | None = None,
+    publication_id: UUID | None = None, owner_uid: UUID | None = None,
 ):
     """Метаданные редакционного списка без текста материалов и персональных данных."""
-    if status not in {"all", "draft", "published", "pending"}:
+    if status not in {"all", "draft", "published", "pending", "withdrawn", "archived"}:
         raise ValueError("Некорректный статус материала")
     return _editor_publication_list(
         session, before=before, status=status, extended=True, category_id=category_id,
-        publication_id=publication_id,
+        publication_id=publication_id, owner_uid=owner_uid,
     )
 
 
 def _editor_publication_list(
     session: Session, *, before: str | None, status: str, extended: bool, category_id: UUID | None = None,
-    publication_id: UUID | None = None,
+    publication_id: UUID | None = None, owner_uid: UUID | None = None,
 ):
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
-    draft = pub.is_published.is_(False)
+    draft = and_(pub.is_published.is_(False), pub.published_version.is_(None), pub.archived_at.is_(None))
     public = and_(pub.is_published.is_(True), pub.published_at <= func.now())
-    history = and_(draft, pub.draft_version > 0)
+    archived = pub.archived_at.is_not(None)
+    withdrawn = and_(pub.is_published.is_(False), pub.published_version.is_not(None), pub.archived_at.is_(None))
+    history = pub.draft_version > 0
     title = case((history, rev.title), else_=pub.title)
     changed = case((history, rev.created_at), else_=pub.updated_at)
     source = _PUBLICATIONS.outerjoin(_REVISIONS, and_(
@@ -137,19 +158,21 @@ def _editor_publication_list(
     if extended:
         source = source.outerjoin(CATEGORY, CATEGORY.c.id == pub.category_id)
         fields += [
-            case((draft, "draft"), (public, "published"), else_="pending"),
+            case((archived, "archived"), (withdrawn, "withdrawn"), (draft, "draft"), (public, "published"), else_="pending"),
             case((public, pub.slug)),
-            case((public, CATEGORY.c.slug)),
+            case((public, CATEGORY.c.slug)), pub.published_version, pub.publication_state_version,
         ]
     q = select(*fields).select_from(source)
     if status == "pending":
         q = q.where(pub.is_published.is_(True), public.is_not(True))
     elif status != "all":
-        q = q.where(draft if status == "draft" else public)
+        q = q.where({"draft": draft, "published": public, "withdrawn": withdrawn, "archived": archived}[status])
     if category_id is not None:
-        q = q.where(pub.category_id == category_id)
+        q = q.where(pub.draft_category_id == category_id)
     if publication_id is not None:
         q = q.where(pub.id == publication_id)
+    if owner_uid is not None:
+        q = q.where(pub.owner_uid == owner_uid)
     if before is not None:
         q = q.where(tuple_(changed, pub.id) < tuple_(*parse_editor_cursor(before)))
     rows = session.execute(q.order_by(changed.desc(), pub.id.desc()).limit(_DRAFT_PAGE_SIZE + 1)).all()
@@ -161,8 +184,8 @@ def _editor_publication_list(
         item = {"publication_id": str(uid), "title": name, "version": version,
                 "updated_at": stamp.astimezone(timezone.utc).isoformat()}
         if extended:
-            state, slug, category_slug = metadata
-            item.update(status=state, slug=slug, category_slug=category_slug)
+            state, slug, category_slug, published_version, state_version = metadata
+            item.update(status=state, slug=slug, category_slug=category_slug, published_version=published_version, state_version=state_version)
         items.append(item)
     next_before = None
     if len(rows) > _DRAFT_PAGE_SIZE:
@@ -174,7 +197,7 @@ def _editor_publication_list(
 def _draft_revisions(publication_id: UUID):
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
     return (rev.publication_id == pub.id, rev.version <= pub.draft_version), (
-        pub.id == publication_id, pub.is_published.is_(False),
+        pub.id == publication_id,
     )
 
 
@@ -206,14 +229,15 @@ def read_draft_revision(session: Session, publication_id: UUID, version: int):
     rev = _REVISIONS.c
     revisions, draft = _draft_revisions(publication_id)
     row = session.execute(
-        select(rev.version, rev.title, rev.content, rev.created_at)
+        select(rev.version, rev.title, rev.content, rev.created_at, rev.editorial_metadata, rev.cover_asset_id)
         .select_from(_PUBLICATIONS.join(_REVISIONS, and_(*revisions)))
         .where(*draft, rev.version == version)
     ).one_or_none()
     if row is None:
         raise DraftNotFound("Версия черновика не найдена")
     return {"publication_id": str(publication_id), "version": row.version, "title": row.title,
-            "content": row.content, "created_at": row.created_at.isoformat()}
+            "content": row.content, "created_at": row.created_at.isoformat(), "metadata": row.editorial_metadata,
+            **({"cover_asset_id": str(row.cover_asset_id)} if row.cover_asset_id else {})}
 
 
 class PublicationSlugTaken(Exception):
@@ -267,10 +291,14 @@ def create_editor_category(session: Session, *, slug: str, title: str, parent_id
     if not title or len(title) > 50 or "\0" in title:
         raise ValueError("Некорректное название рубрики")
     title.encode("utf-8")
-    parent = _required_category(session, parent_id) if parent_id is not None else None
-
     # Параллельные создания не должны превысить предел публичного чтения.
     session.execute(select(func.pg_advisory_xact_lock(761005, 2)))
+    parent = _required_category(session, parent_id) if parent_id is not None else None
+    from components.editorial_categories import ALIASES
+    if session.execute(select(ALIASES.c.slug).where(ALIASES.c.slug == slug)).first():
+        raise CategorySlugTaken
+    if parent is not None and not session.execute(select(CATEGORY.c.is_visible).where(CATEGORY.c.id == parent)).scalar_one():
+        raise DraftCategoryInvalid
     if session.execute(select(func.count()).select_from(CATEGORY)).scalar_one() >= CATEGORY_LIMIT:
         raise CategoryLimitReached
     uid = session.execute(pg_insert(CATEGORY).values(
@@ -281,7 +309,7 @@ def create_editor_category(session: Session, *, slug: str, title: str, parent_id
     return {"id": str(uid), "slug": slug, "title": title, "parent_id": str(parent) if parent else None}
 
 
-def create_draft(session: Session, *, slug: str, title: str, category_id: str | None = None) -> Draft:
+def create_draft(session: Session, *, slug: str, title: str, category_id: str | None = None, owner_uid: UUID | None = None) -> Draft:
     """Создать пустой материал; допуск и транзакция принадлежат вызывающему коду."""
     title = _draft_title(title)
     if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
@@ -292,16 +320,21 @@ def create_draft(session: Session, *, slug: str, title: str, category_id: str | 
     pub = _PUBLICATIONS.c
     result = session.execute(pg_insert(_PUBLICATIONS).values(
         id=uuid4(), slug=slug, title=title, content="", source_type="article",
-        is_published=False, published_at=None, draft_version=0, category_id=category,
+        is_published=False, published_at=None, draft_version=0, category_id=category, draft_category_id=category, owner_uid=owner_uid,
     ).on_conflict_do_nothing(index_elements=[pub.slug]).returning(pub.id)).scalar_one_or_none()
     if result is None:
         raise PublicationSlugTaken
-    return Draft(result, 0, title, "")
+    return Draft(result, 0, title, "", category_id=category)
 
+
+_KEEP_CATEGORY = object()
+_KEEP_METADATA = object()
+_KEEP_COVER = object()
 
 def save_draft(
     session: Session, publication_id: UUID, *, expected_version: int,
-    editor_uid: UUID, title: str, content: str,
+    editor_uid: UUID, title: str, content: str, category_id=_KEEP_CATEGORY,
+    metadata=_KEEP_METADATA, restore_metadata_version=None, cover_asset_id=_KEEP_COVER,
 ) -> Draft:
     """Сохранить версию атомарно в транзакции вызывающего кода, не публикуя."""
     if type(expected_version) is not int or not 0 <= expected_version <= _MAX_VERSION:
@@ -315,57 +348,157 @@ def save_draft(
         raise ValueError("Текст превышает допустимый размер или содержит недопустимый символ")
 
     current = _read(session, publication_id, lock=True)
+    if current.status == "archived":
+        raise ValueError("Восстановите материал из архива перед редактированием")
     if current.version != expected_version:
         raise DraftConflict(current.version)
+    chosen_category = current.category_id if category_id is _KEEP_CATEGORY else (_required_category(session, str(category_id)) if category_id is not None else None)
+    chosen_metadata = current.metadata if metadata is _KEEP_METADATA else metadata
+    if restore_metadata_version is not None:
+        chosen_metadata = read_draft_revision(session, publication_id, restore_metadata_version)["metadata"]
+    chosen_cover = current.cover_asset_id if cover_asset_id is _KEEP_COVER else cover_asset_id
+    if chosen_cover is not None and not isinstance(chosen_cover, UUID):
+        try:
+            chosen_cover = UUID(chosen_cover)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise DraftImageInvalid("Некорректная обложка") from exc
     image_ids = _draft_image_ids(content)
+    if chosen_cover is not None:
+        image_ids.add(chosen_cover)
     if image_ids:
         # Медиатека использует этот модуль для редакционного курсора.
         from components.editorial_media import available_editor_images
         if available_editor_images(session, image_ids) != image_ids:
-            raise DraftImageInvalid("Доступно только загруженное закрытое изображение PNG или JPEG")
-    if (current.title, current.content) == (title, content):
+            raise DraftImageInvalid("Доступно только загруженное закрытое изображение PNG, JPEG или WebP")
+    if (current.title, current.content, current.category_id, current.metadata, current.cover_asset_id) == (title, content, chosen_category, chosen_metadata, chosen_cover):
         return current
     if current.version == _MAX_VERSION:
         raise ValueError("Достигнут предел версий черновика")
 
     version = current.version + 1
     session.execute(insert(_REVISIONS).values(
-        publication_id=publication_id, version=version, editor_uid=editor_uid, title=title, content=content,
+        publication_id=publication_id, version=version, editor_uid=editor_uid, title=title, content=content, editorial_metadata=chosen_metadata, cover_asset_id=chosen_cover,
     ))
-    session.execute(update(_PUBLICATIONS).where(_PUBLICATIONS.c.id == publication_id).values(draft_version=version))
-    return Draft(publication_id, version, title, content)
+    session.execute(update(_PUBLICATIONS).where(_PUBLICATIONS.c.id == publication_id).values(draft_version=version, draft_category_id=chosen_category, draft_cover_asset_id=chosen_cover))
+    return Draft(publication_id, version, title, content, current.published_version, current.state_version, current.status, chosen_category, chosen_metadata, chosen_cover)
 
 
 def publish_draft(
     session: Session, publication_id: UUID, *, expected_version: int, editor_token: str,
-    include_images: bool = False,
+    include_images: bool = False, expected_state_version: int | None = None,
 ) -> Draft:
     """Опубликовать только просмотренную версию; транзакция принадлежит вызывающему коду."""
-    resolve_editor(session, editor_token)
+    from components.auth.editor_permissions import require_editor_permission
+    actor = require_editor_permission(session, editor_token, "publish", publication_id)
     if type(expected_version) is not int or not 0 <= expected_version <= _MAX_VERSION:
         raise ValueError("Некорректная версия черновика")
 
     current = _read(session, publication_id, lock=True)
     if current.version != expected_version:
         raise DraftConflict(current.version)
+    if expected_state_version is None and current.state_version != 0:
+        raise DraftConflict(current.version)
+    if expected_state_version is not None and (type(expected_state_version) is not int or expected_state_version != current.state_version):
+        raise DraftConflict(current.version)
+    if current.status == "archived":
+        raise ValueError("Восстановите материал из архива перед публикацией")
+    if current.status == "published" and current.published_version == current.version:
+        require_editor_permission(session, editor_token, "publish", publication_id)
+        return current
+    from components.editorial_workflow import before_direct_publish, after_direct_publish
+    row = before_direct_publish(session, current, include_images)
+    result = _publish_locked(session, current, include_images=include_images,
+        revalidate=lambda: require_editor_permission(session, editor_token, "publish", publication_id))
+    after_direct_publish(session, current, row, actor.uid)
+    return result
+
+
+def _publish_locked(session, current, *, include_images, revalidate):
+    """One publication implementation; caller holds the publication row lock and checks authorization."""
+    publication_id = current.publication_id
     if not current.title.strip() or not current.content.strip():
         raise ValueError("Для публикации нужны название и текст")
 
     image_ids = _draft_image_ids(current.content)
+    if current.cover_asset_id is not None:
+        image_ids.add(current.cover_asset_id)
     if image_ids and include_images is not True:
         raise PrivateDraftImages("Подтвердите публикацию иллюстраций вместе со статьёй")
 
     # Повторно проверяем текущий допуск после возможного ожидания блокировки.
-    resolve_editor(session, editor_token)
+    revalidate()
     if image_ids:
         from components.editorial_media import snapshot_editor_images
         snapshot_editor_images(session, publication_id, image_ids)
-        resolve_editor(session, editor_token)
-    session.execute(update(_PUBLICATIONS).where(_PUBLICATIONS.c.id == publication_id).values(
-        title=current.title, content=current.content, is_published=True,
-        published_at=func.statement_timestamp(), updated_at=func.statement_timestamp(),
+        revalidate()
+    pub = _PUBLICATIONS.c
+    published_at = session.execute(select(pub.published_at).where(pub.id == publication_id)).scalar_one()
+    category_id = current.category_id
+    stamp = session.execute(select(func.statement_timestamp())).scalar_one()
+    session.execute(pg_insert(_PUBLISHED_REVISIONS).values(publication_id=publication_id, version=current.version,
+        title=current.title, content=current.content, category_id=category_id, published_at=stamp, editorial_metadata=current.metadata, cover_asset_id=current.cover_asset_id).on_conflict_do_nothing())
+    # Re-publishing the same stored version must not silently change its edition date.
+    edition_stamp = session.execute(select(_PUBLISHED_REVISIONS.c.published_at).where(
+        _PUBLISHED_REVISIONS.c.publication_id == publication_id, _PUBLISHED_REVISIONS.c.version == current.version
+    )).scalar_one()
+    session.execute(update(_PUBLICATIONS).where(pub.id == publication_id).values(
+        title=current.title, content=current.content, category_id=category_id, is_published=True, published_version=current.version,
+        publication_state_version=current.state_version + 1, editorial_metadata=current.metadata, edition_published_at=edition_stamp, published_cover_asset_id=current.cover_asset_id,
+        published_at=published_at if published_at is not None and published_at <= stamp else stamp, updated_at=stamp,
     ))
-    return current
+    return Draft(publication_id, current.version, current.title, current.content, current.version, current.state_version + 1, "published", category_id, current.metadata, current.cover_asset_id)
+
+
+def publication_lifecycle(session: Session, publication_id: UUID, *, operation: str,
+                          expected_version: int, expected_state_version: int, editor_token: str,
+                          version: int | None = None, category_id=_KEEP_CATEGORY, metadata=_KEEP_METADATA) -> Draft:
+    editor_uid = resolve_editor(session, editor_token)
+    current = _read(session, publication_id, lock=True)
+    if type(expected_version) is not int or type(expected_state_version) is not int or (current.version, current.state_version) != (expected_version, expected_state_version):
+        raise DraftConflict(current.version)
+    resolve_editor(session, editor_token)
+    pub = _PUBLICATIONS.c
+    if operation == 'restore_version':
+        if type(version) is not int or version < 0 or current.status == 'archived':
+            raise ValueError('Некорректная версия')
+        hist = _PUBLISHED_REVISIONS.c
+        saved = session.execute(select(hist.title, hist.content, hist.category_id, hist.editorial_metadata,hist.cover_asset_id).where(hist.publication_id == publication_id, hist.version == version)).one_or_none()
+        if saved is None:
+            raise DraftNotFound('Опубликованная версия не найдена')
+        return save_draft(session, publication_id, expected_version=current.version, editor_uid=editor_uid, title=saved.title, content=saved.content, category_id=saved.category_id, metadata=saved.editorial_metadata, cover_asset_id=saved.cover_asset_id)
+    if operation == "metadata":
+        if metadata is _KEEP_METADATA:
+            raise ValueError("Укажите метаданные")
+        return save_draft(session, publication_id, expected_version=current.version, editor_uid=editor_uid, title=current.title, content=current.content, metadata=snapshot_metadata(session, metadata, current.metadata, publication_id))
+    if operation == "category":
+        if category_id is _KEEP_CATEGORY:
+            raise ValueError("Укажите рубрику")
+        return save_draft(session, publication_id, expected_version=current.version, editor_uid=editor_uid, title=current.title, content=current.content, category_id=category_id)
+    if operation == 'withdraw' and current.status in {'published', 'pending'}:
+        values = {'is_published': False}
+    elif operation == 'archive' and current.status != 'archived':
+        values = {'is_published': False, 'archived_at': func.statement_timestamp()}
+    elif operation == 'unarchive' and current.status == 'archived':
+        values = {'is_published': False, 'archived_at': None}
+    else:
+        raise ValueError('Операция недоступна для текущего состояния')
+    session.execute(update(_PUBLICATIONS).where(pub.id == publication_id).values(**values,
+        publication_state_version=current.state_version + 1, updated_at=func.statement_timestamp()))
+    return _read(session, publication_id, lock=False)
+
+
+def list_published_revisions(session: Session, publication_id: UUID, before: int | None = None):
+    current = _read(session, publication_id, lock=False)
+    hist = _PUBLISHED_REVISIONS.c
+    q = select(hist.version, hist.title, hist.published_at).where(hist.publication_id == publication_id)
+    if before is not None:
+        if type(before) is not int or before < 1:
+            raise ValueError('Некорректный курсор')
+        q = q.where(hist.version < before)
+    rows = session.execute(q.order_by(hist.version.desc()).limit(_HISTORY_PAGE_SIZE + 1)).all()
+    items = [{'version':row.version, 'title':row.title, 'published_at':row.published_at.isoformat() if row.published_at else None} for row in rows[:_HISTORY_PAGE_SIZE]]
+    return {'publication_id':str(publication_id), 'published_version':current.published_version, 'items':items,
+            'next_before':items[-1]['version'] if len(rows)>_HISTORY_PAGE_SIZE else None}
 
 
 # Flow-graph nodes are the direct list items, numbered in topological order.

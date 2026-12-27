@@ -127,7 +127,7 @@ class EditorialArchiveHTTP(TestCase):
             row=call('POST',E+'/registry/works',201,{'title':title,'kind':'game','year':None,'genre':'','creators':'','characters':characters,'questions':'Синтетическая тема'});registry.append(('editorial_works',row['id']));works.append(row['id'])
         call('GET',P+'/works/'+works[0],404,auth=False);call('GET',P+'/sources/'+source['id'],404,auth=False)
         ctx={'work_ids':works,'spoiler_warning':True,'scripture':[{'book':'Матфей','chapter':6,'verse_start':9,'verse_end':13,'translation':'','source_id':None,'excerpt':'','verified':False},{'book':'Лука','chapter':1,'verse_start':1,'verse_end':1,'translation':'Стендовая проверка','source_id':source['id'],'excerpt':'Синтетический текст стенда — не библейская цитата','verified':True}], 'patristic':[{'source_id':source['id'],'locator':'Глава 2, с. 7','mode':'paraphrase'}],'attachments':[{'asset_id':assets[0],'description':'Памятка'}]}
-        payload={'author_ids':[],'source_ids':[source['id']],'abstract':'','keywords':[],'reading_context':ctx}
+        payload={'author_ids':[],'source_ids':[source['id']],'abstract':'','keywords':[],'reading_context':ctx,'classification':{'publication_type_id':None,'origin':'archive','origin_source_id':source['id'],'checked_on':None}}
         def metadata(v,sv,value,status=200):return call('POST',D+'/lifecycle',status,{'operation':'metadata','expected_version':v,'expected_state_version':sv,'metadata':value})
         bad=ctx|{'scripture':[ctx['scripture'][0]|{'chapter':999}]};metadata(0,0,payload|{'reading_context':bad},422)
         bad=ctx|{'scripture':[ctx['scripture'][1]|{'verified':False}]};metadata(0,0,payload|{'reading_context':bad},422)
@@ -147,7 +147,7 @@ class EditorialArchiveHTTP(TestCase):
         self.assertIn('Скачать пособие (PDF)',html.decode());self.assertNotIn('PRIVATE-HIDDEN-CHAPTER',html.decode())
         html,_=call('GET','/catalog/materials/'+slug,200,auth=False,binary=True);document=html.decode()
         self.assertLess(document.index('материал содержит спойлеры'),document.index('Длинный проверочный кириллический текст'))
-        self.assertIn('Матфей 6:9–13',document);self.assertIn('Приложение 0.pdf',document);self.assertIn('Синтетический труд',document)
+        self.assertIn('Матфей 6:9–13',document);self.assertIn('Приложение 0.pdf',document);self.assertIn('Синтетический труд',document);self.assertIn('Источник происхождения:',document)
         html,_=call('GET','/sources/'+source['id'],200,auth=False,binary=True);self.assertIn('Синтетический труд',html.decode())
         html,_=call('GET','/works/'+works[0],200,auth=False,binary=True);self.assertIn('Ведьмак 3',html.decode())
         html,_=call('GET','/sources',200,auth=False,binary=True);self.assertIn('Синтетический труд',html.decode())

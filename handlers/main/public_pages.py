@@ -149,6 +149,9 @@ def _article(article, origin):
         body += '<p>Тип: '+escape(classification['publication_type']['name'])+'</p>'
     if classification.get('origin') in ('author','archive'):
         body += '<p>Происхождение: '+('Авторская работа' if classification['origin']=='author' else 'Архивный материал')+'</p>'
+    origin_source=next((row for row in profile.get('bibliography',[]) if isinstance(row,dict) and row.get('id')==classification.get('origin_source_id')),None) if classification.get('origin_source_id') else None
+    if origin_source:
+        body+='<p>Источник происхождения: '+_link('/sources/'+segment(origin_source['id']),origin_source.get('work_title') or origin_source['description'])+'</p>'
     if classification.get('checked_on'):
         body += '<p>Проверено: <time datetime="'+escape(classification['checked_on'],quote=True)+'">'+escape(classification['checked_on'])+'</time></p>'
     if profile.get('abstract'):

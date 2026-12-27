@@ -142,6 +142,15 @@ def _article(article, origin):
     body = '<article class="article-sheet"><header class="article-sheet__header"><h1>'+escape(article['title'])+'</h1>'
     if author_text:
         body += '<p>Авторы: '+author_text+'</p>'
+    if article.get('categories'):
+        body += '<p>Рубрики: '+', '.join(_link('/catalog/'+segment(cat['slug']),cat['title']) for cat in article['categories'])+'</p>'
+    classification=profile.get('classification') or {}
+    if classification.get('publication_type'):
+        body += '<p>Тип: '+escape(classification['publication_type']['name'])+'</p>'
+    if classification.get('origin') in ('author','archive'):
+        body += '<p>Происхождение: '+('Авторская работа' if classification['origin']=='author' else 'Архивный материал')+'</p>'
+    if classification.get('checked_on'):
+        body += '<p>Проверено: <time datetime="'+escape(classification['checked_on'],quote=True)+'">'+escape(classification['checked_on'])+'</time></p>'
     if profile.get('abstract'):
         body += '<p>'+escape(profile['abstract'])+'</p>'
     if profile.get('keywords'):
@@ -153,13 +162,43 @@ def _article(article, origin):
     body += '<p class="article-export-actions">'+_link(pdf_path,'Скачать PDF')+'</p></header>'
     if _cover(article,origin):
         body += '<figure><img src="'+escape(article['cover_image']['url'],quote=True)+'" alt="'+escape(str(article['cover_image'].get('alt') or ''),quote=True)+'"></figure>'
+    reading=article.get('reading_context') or {}
+    if reading.get('spoiler_warning'):
+        body+='<p role="note"><strong>Внимание: материал содержит спойлеры.</strong></p>'
+    if reading.get('works'):
+        body+='<p>Произведения: '+', '.join(_link('/works/'+segment(row['id']),row['title']) for row in reading['works'])+'</p>'
     body += '<div class="article-sheet__reading"><div class="article-sheet__content">'+article['content']+'</div></div>'
+    if reading.get('scripture'):
+        body+='<section><h2>Библейские ссылки</h2>'
+        for row in reading['scripture']:
+            caption=escape(row['reference'])+(' — '+escape(row['translation']) if row['translation'] else '')
+            source=_link('/sources/'+segment(row['source_id']),'Источник') if row.get('source_id') else ''
+            if row.get('verified') and row.get('excerpt'):
+                body+='<details><summary>'+caption+'</summary><blockquote>'+escape(row['excerpt'])+'</blockquote>'+source+'</details>'
+            else:body+='<p>'+caption+' '+source+'</p>'
+        body+='</section>'
+    if reading.get('patristic'):
+        body+='<section><h2>Святоотеческие ссылки</h2><ul>'
+        sources={row['id']:row for row in profile.get('bibliography',[])}
+        for row in reading['patristic']:
+            source=sources.get(row['source_id']) or {}
+            body+='<li>'+_link('/sources/'+segment(row['source_id']),source.get('work_title') or source.get('description') or 'Источник')+' — '+escape(row['locator'])+' ('+('цитата' if row['mode']=='quote' else 'пересказ')+')</li>'
+        body+='</ul></section>'
+    if reading.get('attachments'):
+        body+='<section><h2>Приложения</h2><ul>'+''.join('<li>'+_link('/api/public/v1/sites/logos/publications/'+segment(article['slug'])+'/attachments/'+segment(row['asset_id']),row['name'])+' — '+escape(row['description'])+' ('+escape(row['mime_type'])+', '+str(row['size_bytes'])+' Б)</li>' for row in reading['attachments'])+'</ul></section>'
     if items:
         body += '<section class="article-sheet__bibliography"><h2>Источники и литература</h2><ol>'+''.join(items)+'</ol></section>'
     relations=article.get('relationships') or {}
     for heading,rows in [('Связанные материалы',relations.get('related_materials') or []),((relations.get('cycle') or {}).get('title') or 'Цикл',(relations.get('cycle') or {}).get('items') or [])]:
         if rows:
             body+='<section><h2>'+escape(heading)+'</h2><ol>'+''.join('<li>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),row['title'])+'</li>' for row in rows)+'</ol></section>'
+    for collection in article.get('collections',[]):
+        body+='<section><h2>'+_link('/projects/'+segment(collection['slug']),collection['title'])+'</h2>'
+        for key,label in [('previous','← Предыдущая глава'),('next','Следующая глава →')]:
+            row=collection.get(key)
+            if row:
+                body+='<p>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),label+': '+row['title'])+'</p>'
+        body+='</section>'
     if relations.get('terms'):
         body+='<section><h2>Словарные термины</h2><dl>'+''.join('<dt>'+escape(row['term'])+'</dt><dd>'+escape(row['definition'])+'</dd>' for row in relations['terms'])+'</dl></section>'
     if relations.get('genealogy'):
@@ -213,7 +252,7 @@ class PublicPageHost:
     def redirect(self, path, request, *, preserve=False):
         if preserve:
             # Routing parameters only; no external destinations or arbitrary reflected query data.
-            valid=[(key,value) for key,value in request.query_params.multi_items() if key in {'page','q','from','to'} and len(value)<=160]
+            valid=[(key,value) for key,value in request.query_params.multi_items() if key in {'page','q','from','to','origin'} and len(value)<=160]
             if valid:
                 path += '?' + urlencode(valid)
         return RedirectResponse(path,status_code=301,headers={'Cache-Control':'no-cache','X-Content-Type-Options':'nosniff'})
@@ -231,7 +270,67 @@ class PublicPageHost:
         featured=settings.get('featured_materials') or []
         cards=[{**row,'category':{'slug':row['category_slug']}} for row in featured] if featured else payload['latest_publications']
         section='Рекомендуемые материалы' if featured else 'Новые материалы'
-        return self.render(request,title=title,description=description,path=path,body=_header(brand+'<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p><h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description})
+        projects=payload.get('collections') or []
+        entrances='<form action="/materials" method="get"><label>Поиск по архиву <input name="q" maxlength="160"></label><button>Найти</button></form><p>'+_link('/materials?origin=author','Авторские работы')+' · '+_link('/materials?origin=archive','Архивные материалы')+' · '+_link('/dictionary','Словарь')+' · '+_link('/sources','Источники')+'</p>'
+        if projects:
+            entrances+='<h2>Спецпроекты и пособия</h2><ul>'+''.join('<li>'+_link('/projects/'+segment(row['slug']),row['title'])+'</li>' for row in projects)+'</ul>'
+        return self.render(request,title=title,description=description,path=path,body=_header(brand+'<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p>'+entrances+'<h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description})
+
+    def project(self,request,slug):
+        status,payload=_call(api.get_public_collection,slug)
+        if status!=200:
+            return self.error(request,404 if status==404 else 503)
+        item=payload['item'];path='/projects/'+segment(item['slug'])
+        if request.url.path.endswith('/'):
+            return self.redirect(path,request)
+        description=_plain(item['description'] or item['title'])
+        body='<h1>'+escape(item['title'])+'</h1><p>'+escape(description)+'</p>'
+        for section in item['sections']:
+            body+='<h2>'+escape(section['title'])+'</h2><ol>'+''.join('<li>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),row['title'])+'</li>' for row in section['items'])+'</ol>'
+        if not item['sections']:
+            body+='<p>Опубликованных материалов пока нет.</p>'
+        elif item['kind']=='course':
+            body+='<p>'+_link('/api/public/v1/sites/logos/collections/'+segment(item['slug'])+'/pdf','Скачать пособие (PDF)')+'</p>'
+        return self.render(request,title=item['title']+' | Logos',description=description,path=path,body=_header(body),structured={'@type':'CollectionPage','name':item['title'],'description':description})
+
+    def reference(self,request,identifier,kind):
+        try:
+            page=int(api._publication_parameter(request.query_params,'page','1',12))
+            if page<1 or (page-1)*PAGE_SIZE>10_000:raise ValueError
+        except ValueError:return self.error(request,400)
+        status,payload=_call(api.get_public_work if kind=='works' else api.get_public_source,identifier,limit=PAGE_SIZE,offset=(page-1)*PAGE_SIZE)
+        if status!=200:return self.error(request,404 if status in (400,404) else 503)
+        row=payload['item'];title=row['title'] if kind=='works' else row.get('work_title') or row['description']
+        if page>1 and not payload['items']:return self.error(request,404)
+        body='<h1>'+escape(title)+'</h1>'
+        if kind=='works':body+='<p>Связанные разборы могут содержать спойлеры.</p>'
+        fields=('year','genre','creators','characters','questions') if kind=='works' else ('description','edition','archive_reference')
+        for key in fields:
+            if row.get(key):body+='<p>'+escape(str(row[key]))+'</p>'
+        if row.get('work_author'):body+='<p>'+escape(row['work_author']['name'])+'</p>'
+        if kind=='sources' and row.get('url'):
+            from components.editorial_metadata import safe_url
+            try:url=safe_url(row['url'])
+            except ValueError:url=''
+            if url:body+='<p>'+_link(url,'Документ')+'</p>'
+        body+='<h2>Связанные публикации</h2>'+_cards(payload['items'])
+        path='/'+kind+'/'+segment(identifier)
+        if page>1:body+=_link(path+'?page='+str(page-1),'← Предыдущая')
+        if page*PAGE_SIZE<payload['pagination']['total']:body+=_link(path+'?page='+str(page+1),'Следующая →')
+        return self.render(request,title=title+' | Logos',description=_plain(title),path=path+('?page='+str(page) if page>1 else ''),body=_header(body),structured={'@type':'CollectionPage','name':title})
+
+    def sources(self,request):
+        try:
+            page=int(api._publication_parameter(request.query_params,'page','1',12))
+            if page<1 or (page-1)*PAGE_SIZE>10_000:raise ValueError
+        except ValueError:return self.error(request,400)
+        status,payload=_call(api.get_public_sources,limit=PAGE_SIZE,offset=(page-1)*PAGE_SIZE)
+        if status!=200:return self.error(request,503)
+        if page>1 and not payload['items']:return self.error(request,404)
+        body='<h1>Источники</h1><ul>'+''.join('<li>'+_link('/sources/'+segment(row['id']),row.get('work_title') or row['description'])+'</li>' for row in payload['items'])+'</ul>'
+        if page>1:body+=_link('/sources?page='+str(page-1),'← Предыдущая')
+        if page*PAGE_SIZE<payload['pagination']['total']:body+=_link('/sources?page='+str(page+1),'Следующая →')
+        return self.render(request,title='Источники | Logos',path='/sources'+('?page='+str(page) if page>1 else ''),body=_header(body),structured={'@type':'CollectionPage','name':'Источники'})
 
     def catalog(self, request):
         status,payload=_call(api.get_public_categories)
@@ -259,9 +358,10 @@ class PublicPageHost:
             query=api._publication_parameter(params,'q','',160)
             start=api._publication_parameter(params,'from','',10)
             end=api._publication_parameter(params,'to','',10)
+            origin=api._publication_parameter(params,'origin','',20)
         except ValueError:
             return self.error(request,400)
-        values={'limit':PAGE_SIZE,'offset':(page-1)*PAGE_SIZE,'q':query,'from':start,'to':end}
+        values={'limit':PAGE_SIZE,'offset':(page-1)*PAGE_SIZE,'q':query,'from':start,'to':end,'origin':origin}
         if item:
             values['category']=item['slug']
         status,payload=_call(api.get_public_publications,**values)
@@ -273,12 +373,12 @@ class PublicPageHost:
         heading=item['title'] if item else 'Все материалы'
         description=_plain((item or {}).get('seo_description') or (item or {}).get('description') or f'Опубликованные материалы: {heading}')
         title=(item or {}).get('seo_title') or heading+' | Logos'
-        noindex=bool(query or start or end)
+        noindex=bool(query or start or end or origin)
         canonical=root+('?' + urlencode({'page':page}) if page>1 and not noindex else '')
         body='<h1>'+escape(heading)+'</h1><p>'+escape(description)+'</p>'+_cards(payload['items'])
         pages=[]
         def page_path(number):
-            fields={key:value for key,value in {'q':query,'from':start,'to':end,'page':number if number>1 else ''}.items() if value}
+            fields={key:value for key,value in {'q':query,'from':start,'to':end,'origin':origin,'page':number if number>1 else ''}.items() if value}
             return root+('?' + urlencode(fields) if fields else '')
         if page>1:
             pages.append(_link(page_path(page-1),'← Предыдущая'))
@@ -367,10 +467,13 @@ class PublicPageHost:
                     return self.error(request,503)
                 pub=api.PUBLICATION.c
                 author_ids=func.jsonb_path_query_array(pub.editorial_metadata,literal_column("'$.authors[*].id'::jsonpath"),type_=JSONB)
-                rows=db.execute(select(pub.slug,pub.category_id,pub.published_at,pub.edition_published_at,author_ids.label('author_ids')).where(*api._published_filter()).order_by(pub.id).limit(SITEMAP_LIMIT+1))
-                paths={'/':None,'/catalog':None,'/materials':None,'/dictionary':None}
+                source_ids=func.jsonb_path_query_array(pub.editorial_metadata,literal_column("'$.bibliography[*].id'::jsonpath"),type_=JSONB)
+                work_ids=func.jsonb_path_query_array(pub.editorial_metadata,literal_column("'$.reading_context.works[*].id'::jsonpath"),type_=JSONB)
+                rows=db.execute(select(pub.slug,pub.category_id,pub.published_at,pub.edition_published_at,author_ids.label('author_ids'),source_ids.label('source_ids'),work_ids.label('work_ids')).where(*api._published_filter()).order_by(pub.id).limit(SITEMAP_LIMIT+1))
+                paths={'/':None,'/catalog':None,'/materials':None,'/dictionary':None,'/sources':None}
                 from components.site_settings import list_info_pages
                 paths.update({'/info/'+segment(row['slug']):None for row in list_info_pages(db,public=True)})
+                paths.update({'/projects/'+segment(row['slug']):None for row in api.public_collections(db)})
                 cats={item['id']:item['slug'] for item in categories}
                 paths.update({category_path(slug):None for slug in cats.values()})
                 for row in rows:
@@ -379,6 +482,8 @@ class PublicPageHost:
                     paths[path]=(row.edition_published_at or row.published_at).isoformat()
                     for uid in row.author_ids or []:
                         paths[author_path(uid)]=None
+                    for uid in row.source_ids or []:paths['/sources/'+segment(uid)]=None
+                    for uid in row.work_ids or []:paths['/works/'+segment(uid)]=None
                     if len(paths)>SITEMAP_LIMIT:
                         return self.error(request,503)
                 root=ET.Element('urlset',xmlns=SITEMAP_NS)
@@ -421,11 +526,15 @@ def install_public_pages(app, dist, editor_enabled=False):
     def editor_draft(request:Request,uid:str): return editor(request)
     def info(request:Request,slug:str): return host.info(request,slug)
     def dictionary(request:Request): return host.dictionary(request)
+    def project(request:Request,slug:str): return host.project(request,slug)
+    def work(request:Request,identifier:str): return host.reference(request,identifier,'works')
+    def source(request:Request,identifier:str): return host.reference(request,identifier,'sources')
+    def sources(request:Request): return host.sources(request)
     def sitemap(request:Request): return host.sitemap(request)
     def robots(request:Request): return host.robots(request)
     paths={'/':home,'/catalog':catalog,'/materials':materials,'/catalog/{slug}':category,'/catalog/{category}/{slug}':publication,'/authors/{uid}':author,
         '/lecture':old_catalog,'/lecture/{slug}':old_category,'/lecture/{category}/{slug}':old_publication,'/editor':editor,'/editor/categories':editor,'/editor/drafts/{uid}':editor_draft,
-        '/editor/settings':editor,'/info/{slug}':info,'/dictionary':dictionary,'/sitemap.xml':sitemap,'/robots.txt':robots}
+        '/editor/settings':editor,'/editor/collections':editor,'/projects/{slug}':project,'/works/{identifier}':work,'/sources/{identifier}':source,'/sources':sources,'/info/{slug}':info,'/dictionary':dictionary,'/sitemap.xml':sitemap,'/robots.txt':robots}
     for path,endpoint in paths.items():
         app.add_api_route(path,endpoint,methods=['GET','HEAD'],include_in_schema=False)
         if path not in ('/','/sitemap.xml','/robots.txt'):

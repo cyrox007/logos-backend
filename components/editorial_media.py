@@ -244,9 +244,9 @@ def media_usage(db, uid):
     # Conservative check across live, draft, history, cover and CMS blocks.
     # A textual legacy reference prevents deletion too, rather than risking loss.
     rules = {
-        "articles": "SELECT 1 FROM publications WHERE strpos(lower(content),:id)>0 OR strpos(lower(coalesce(extra_data::text,'')),:id)>0 OR CAST(draft_cover_asset_id AS text)=:id OR CAST(published_cover_asset_id AS text)=:id",
-        "draft_history": "SELECT 1 FROM publication_draft_revisions WHERE strpos(lower(content),:id)>0 OR CAST(cover_asset_id AS text)=:id",
-        "published_history": "SELECT 1 FROM publication_published_revisions WHERE strpos(lower(content),:id)>0 OR CAST(cover_asset_id AS text)=:id",
+        "articles": "SELECT 1 FROM publications WHERE strpos(lower(content),:id)>0 OR strpos(lower(coalesce(extra_data::text,'')),:id)>0 OR CAST(draft_cover_asset_id AS text)=:id OR CAST(published_cover_asset_id AS text)=:id OR strpos(lower(coalesce(editorial_metadata::text,'')),:id)>0",
+        "draft_history": "SELECT 1 FROM publication_draft_revisions WHERE strpos(lower(content),:id)>0 OR CAST(cover_asset_id AS text)=:id OR strpos(lower(coalesce(editorial_metadata::text,'')),:id)>0",
+        "published_history": "SELECT 1 FROM publication_published_revisions WHERE strpos(lower(content),:id)>0 OR CAST(cover_asset_id AS text)=:id OR strpos(lower(coalesce(editorial_metadata::text,'')),:id)>0",
         "snapshots": "SELECT 1 FROM publication_image_snapshots WHERE CAST(source_asset_id AS text)=:id",
         "category_covers": "SELECT 1 FROM category_cover_snapshots WHERE CAST(source_asset_id AS text)=:id",
         "site_logo": "SELECT 1 FROM site_logo_snapshot WHERE CAST(source_asset_id AS text)=:id",

@@ -1,7 +1,7 @@
 """Versioned rubric management. All operations use the existing editorial DB."""
 from uuid import UUID
 from sqlalchemy import column, table, select, update, delete, insert, func, Uuid
-from components.editorial_drafts import CATEGORY, _PUBLICATIONS, _PUBLISHED_REVISIONS, _PUBLICATION_SLUG, CATEGORY_LIMIT
+from components.editorial_drafts import CATEGORY, _PUBLICATIONS, _REVISIONS, _PUBLISHED_REVISIONS, _PUBLICATION_SLUG, CATEGORY_LIMIT
 
 ALIASES = table('category_slug_aliases', column('slug'), column('category_id', Uuid))
 
@@ -51,6 +51,9 @@ def change_category(db, raw_id, payload, *, remove=False):
             select(CATEGORY.c.id).where(CATEGORY.c.parent_id == uid),
             select(pub.id).where((pub.category_id == uid) | (pub.draft_category_id == uid)),
             select(_PUBLISHED_REVISIONS.c.publication_id).where(_PUBLISHED_REVISIONS.c.category_id == uid),
+            select(pub.id).where(pub.editorial_metadata.contains({'additional_category_ids':[str(uid)]})),
+            select(_REVISIONS.c.publication_id).where(_REVISIONS.c.editorial_metadata.contains({'additional_category_ids':[str(uid)]})),
+            select(_PUBLISHED_REVISIONS.c.publication_id).where(_PUBLISHED_REVISIONS.c.editorial_metadata.contains({'additional_category_ids':[str(uid)]})),
             select(ALIASES.c.category_id).where(ALIASES.c.category_id == uid),
         ):
             if db.execute(query.limit(1)).first():

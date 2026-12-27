@@ -186,7 +186,7 @@ def _draft(token, publication_id, payload=None, *, preview=False):
 
 def _registry(token, kind, before=None, payload=None, identifier=None):
     with Database.connect_database(editor=True) as db, db.begin():
-        require_editor_permission(db, token, "read" if payload is None else "category")
+        require_editor_permission(db, token, "read" if payload is None and kind != "collections" else "category")
         result = list_registry(db, kind, before) if payload is None else write_registry(db, kind, payload, identifier)
         resolve_editor(db, token)
         return result
@@ -202,7 +202,15 @@ def _publish(token, publication_id, payload):
 
 def _lifecycle(token, publication_id, payload):
     with Database.connect_database(editor=True) as db, db.begin():
-        require_editor_permission(db, token, "write" if payload["operation"] == "metadata" else "publish", _publication_id(publication_id))
+        uid=_publication_id(publication_id)
+        require_editor_permission(db, token, "write" if payload["operation"] == "metadata" else "publish", uid)
+        if payload['operation']=='metadata' and isinstance(payload.get('metadata'),dict):
+            incoming=payload['metadata'].get('reading_context')
+            if isinstance(incoming,dict) and isinstance(incoming.get('attachments'),list):
+                current=(read_draft(db,uid).metadata or {}).get('reading_context',{}).get('attachments',[])
+                existing={row['asset_id'] for row in current}
+                if any(isinstance(row,dict) and isinstance(row.get('asset_id'),str) and row['asset_id'] not in existing for row in incoming['attachments']):
+                    require_editor_permission(db,token,'media_write',uid)
         return publication_lifecycle(db, _publication_id(publication_id), editor_token=token, **payload)
 
 

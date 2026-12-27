@@ -75,7 +75,10 @@ class EditorialArchiveHTTP(TestCase):
         reordered=course|{'sections':[{'title':'Организация','publication_ids':[str(pubs[2]),str(pubs[1]),str(pubs[0])]}],'expected_version':1}
         call('PUT',E+'/registry/collections/'+collections[1],200,reordered)
         current=next(row for row in call('GET',article,200,auth=False)['item']['collections'] if row['slug']==course['slug']);self.assertEqual(current['previous']['id'],str(pubs[2]));self.assertIsNone(current['next'])
-        call('PUT',E+'/registry/collections/'+collections[1],409,reordered)
+        call('PUT',E+'/registry/collections/'+collections[1],409,course|{'expected_version':1,'sections':[{'title':'Устаревший раздел','publication_ids':[str(pubs[0])]}]})
+        with engine.connect() as db:
+            saved=db.execute(text('SELECT version,sections FROM editorial_collections WHERE id=:id'),{'id':collections[1]}).mappings().one()
+            self.assertEqual(saved['version'],2);self.assertEqual(saved['sections'],reordered['sections'])
         call('PUT',E+'/registry/collections/'+collections[0],200,project|{'is_visible':False,'expected_version':1})
         call('GET',P+'/collections/'+project['slug'],404,auth=False)
         self.assertEqual(call('GET',article,200,auth=False)['item']['slug'],slug)
@@ -121,12 +124,12 @@ class EditorialArchiveHTTP(TestCase):
                 body=response.read();self.assertEqual(response.status,status,body[:500]);return (body,response.headers) if binary else (json.loads(body) if body else None)
         E='/api/editor';P='/api/public/v1/sites/logos';D=E+'/drafts/'+str(pubs[0]);slug=f'context-{seed}-0';article=P+'/publications/'+slug
         author=call('POST',E+'/registry/authors',201,{'name':'Синтетический автор','biography':'Только стенд'});registry.append(('editorial_authors',author['id']))
-        source=call('POST',E+'/registry/sources',201,{'description':'Стендовый источник','url':'https://example.test/reference','archive_reference':'','author_id':author['id'],'work_title':'Синтетический труд','edition':'Стендовое издание'});registry.append(('editorial_sources',source['id']))
+        source=call('POST',E+'/registry/sources',201,{'description':'Стендовый источник','url':'https://example.test/reference','archive_reference':'Архивный шифр 123','author_id':author['id'],'work_title':'Синтетический труд','edition':'Стендовое издание'});registry.append(('editorial_sources',source['id']))
         works=[]
         for title,characters in [('Ведьмак 3: Дикая Охота','Сианна, Деттлафф'),('Cyberpunk 2077','Джошуа Стивенсон')]:
             row=call('POST',E+'/registry/works',201,{'title':title,'kind':'game','year':None,'genre':'','creators':'','characters':characters,'questions':'Синтетическая тема'});registry.append(('editorial_works',row['id']));works.append(row['id'])
         call('GET',P+'/works/'+works[0],404,auth=False);call('GET',P+'/sources/'+source['id'],404,auth=False)
-        ctx={'work_ids':works,'spoiler_warning':True,'scripture':[{'book':'Матфей','chapter':6,'verse_start':9,'verse_end':13,'translation':'','source_id':None,'excerpt':'','verified':False},{'book':'Лука','chapter':1,'verse_start':1,'verse_end':1,'translation':'Стендовая проверка','source_id':source['id'],'excerpt':'Синтетический текст стенда — не библейская цитата','verified':True}], 'patristic':[{'source_id':source['id'],'locator':'Глава 2, с. 7','mode':'paraphrase'}],'attachments':[{'asset_id':assets[0],'description':'Памятка'}]}
+        ctx={'work_ids':works,'spoiler_warning':True,'scripture':[{'book':'Матфей','chapter':6,'verse_start':9,'verse_end':13,'translation':'','source_id':None,'excerpt':'','verified':False},{'book':'Лука','chapter':1,'verse_start':1,'verse_end':1,'translation':'Стендовая проверка','source_id':source['id'],'excerpt':'Синтетический текст стенда — не библейская цитата','verified':True}], 'patristic':[{'source_id':source['id'],'locator':'Глава 2, с. 7','mode':'paraphrase'},{'source_id':source['id'],'locator':'Глава 3, с. 8','mode':'quote'}],'attachments':[{'asset_id':assets[0],'description':'Памятка'}]}
         payload={'author_ids':[],'source_ids':[source['id']],'abstract':'','keywords':[],'reading_context':ctx,'classification':{'publication_type_id':None,'origin':'archive','origin_source_id':source['id'],'checked_on':None}}
         def metadata(v,sv,value,status=200):return call('POST',D+'/lifecycle',status,{'operation':'metadata','expected_version':v,'expected_state_version':sv,'metadata':value})
         bad=ctx|{'scripture':[ctx['scripture'][0]|{'chapter':999}]};metadata(0,0,payload|{'reading_context':bad},422)
@@ -154,12 +157,36 @@ class EditorialArchiveHTTP(TestCase):
         html,_=call('GET','/sitemap.xml',200,auth=False,binary=True);self.assertIn('/projects/'+course['slug'],html.decode());self.assertIn('/works/'+works[0],html.decode())
 
         raw,_=call('GET',pdf,200,auth=False,binary=True);doc=PdfReader(BytesIO(raw));self.assertGreaterEqual(len(doc.pages),4);content='\n'.join(page.extract_text() or '' for page in doc.pages)
+        content=' '.join(content.split())  # PDF line wrapping does not change the extracted wording.
         for value in ('Стендовое пособие','Оглавление','Стендовая первая глава','Стендовая последняя глава','Приложения','Стендовый источник','Стендовая иллюстрация'):self.assertIn(value,content)
         self.assertNotIn('PRIVATE-HIDDEN-CHAPTER',content);self.assertLess(content.index('Стендовая первая глава'),content.index('Стендовая последняя глава'))
-        v2=metadata(1,1,payload|{'reading_context':ctx|{'attachments':[{'asset_id':assets[1],'description':'Новая памятка'}]}})
+        def pdf_text(path):
+            raw,_=call('GET',path,200,auth=False,binary=True)
+            return '\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(raw)).pages)
+        def assert_reference_text(content,old=True):
+            content=' '.join(content.split())
+            for value in ('Библейские ссылки','Матфей 6:9–13','Лука 1:1','Стендовая проверка','Святоотеческие ссылки','Глава 2, с. 7','Пересказ','Глава 3, с. 8','Прямая цитата','Синтетический автор','Синтетический труд','Архивный шифр 123','https://example.test/reference','Источник [1]'):
+                self.assertIn(value,content)
+            self.assertLess(content.index('материал содержит спойлеры'),content.index('Длинный проверочный кириллический текст'))
+            self.assertEqual(content.count('Проверенный текст:'),1)
+            if old:
+                self.assertIn('Стендовое издание',content);self.assertNotIn('PRIVATE-NEW-EDITION',content)
+                self.assertIn('Синтетический текст стенда — не библейская цитата',content)
+                self.assertNotIn('PRIVATE-NEW-EXCERPT',content)
+            else:
+                self.assertIn('PRIVATE-NEW-EDITION',content);self.assertIn('PRIVATE-NEW-EXCERPT',content)
+                self.assertNotIn('Стендовое издание',content)
+        assert_reference_text(content)
+        assert_reference_text(pdf_text(article+'/pdf'))
+        # Changing current source registry and working draft cannot rewrite either published PDF.
+        updated=call('PUT',E+'/registry/sources/'+source['id'],200,{'description':'Стендовый источник','url':'https://example.test/reference','archive_reference':'Архивный шифр 123','author_id':author['id'],'work_title':'Синтетический труд','edition':'PRIVATE-NEW-EDITION','expected_version':source['version']})
+        v2=metadata(1,1,payload|{'source_refresh':{source['id']:updated['version']},'reading_context':ctx|{'scripture':[ctx['scripture'][0],ctx['scripture'][1]|{'excerpt':'PRIVATE-NEW-EXCERPT'}],'attachments':[{'asset_id':assets[1],'description':'Новая памятка'}]}})
+        assert_reference_text(pdf_text(article+'/pdf'))
+        assert_reference_text(pdf_text(pdf))
         self.assertEqual(call('GET',article+'/attachments/'+assets[0],200,auth=False,binary=True)[0],files[0]);call('GET',article+'/attachments/'+assets[1],404,auth=False,binary=True)
         call('POST',D+'/publish',200,{'expected_version':v2['version'],'expected_state_version':1,'include_images':True});call('GET',article+'/attachments/'+assets[0],404,auth=False,binary=True);self.assertEqual(call('GET',article+'/attachments/'+assets[1],200,auth=False,binary=True)[0],files[1])
         with Session(engine) as db,db.begin():self.assertTrue(any(media_usage(db,assets[0]).values()))
         call('PUT',E+'/registry/collections/'+row['id'],200,course|{'sections':[{'title':'Учебные главы','publication_ids':[str(pubs[2]),str(pubs[1]),str(pubs[0])]}],'expected_version':1})
         raw,_=call('GET',pdf,200,auth=False,binary=True);content='\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(raw)).pages);self.assertLess(content.index('Стендовая последняя глава'),content.index('Стендовая первая глава'));self.assertIn('Новая памятка',content)
+        assert_reference_text(content,old=False);assert_reference_text(pdf_text(article+'/pdf'),old=False)
         call('POST',D+'/lifecycle',200,{'operation':'withdraw','expected_version':v2['version'],'expected_state_version':2});raw,_=call('GET',pdf,200,auth=False,binary=True);content='\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(raw)).pages);self.assertNotIn('Стендовая первая глава',content);call('GET',article+'/attachments/'+assets[1],404,auth=False,binary=True);call('GET',P+'/works/'+works[0],404,auth=False)

@@ -203,6 +203,7 @@ class PdfRenderer:
         from reportlab.lib.styles import ParagraphStyle
         from reportlab.lib.units import mm
         self.deadline=deadline;self.images=images;self.story=[];self.notes={};self.definitions={};self.image_cache={}
+        self.metadata_chars=0
         self.available=168*mm; self.max_image_height=170*mm
         self.normal=ParagraphStyle('Body',fontName='Logos',fontSize=10.4,leading=15.0,spaceAfter=7,splitLongWords=True)
         self.title=ParagraphStyle('Title',parent=self.normal,fontName='Logos-Bold',fontSize=20,leading=26,spaceAfter=12,keepWithNext=True)
@@ -325,6 +326,40 @@ class PdfRenderer:
             for identifier,number in self.notes.items():
                 self.paragraph(f'[{number}] '+self.inline(self.definitions[identifier]),self.note)
 
+    def metadata_line(self,value,style=None):
+        # Bound the extra structured text across the whole document, including courses.
+        self.metadata_chars+=len(value)
+        if self.metadata_chars>MAX_TEXT:
+            raise PdfLimit('Сведения об источниках превышают допустимый объём PDF')
+        self.paragraph(escape(value),style)
+
+    def reading_references(self,meta):
+        # Sources and excerpts are from this exact published article snapshot,
+        # never from current registry entries or an external scripture corpus.
+        reading=meta.get('reading_context') or {}
+        bibliography=meta.get('bibliography') or []
+        sources={row['id']:(index,row) for index,row in enumerate(bibliography,1)}
+        def source_label(identifier):
+            if identifier not in sources:return ''
+            index,row=sources[identifier]
+            return ' — '.join(filter(None,[f'Источник [{index}]', (row.get('work_author') or {}).get('name'),row.get('work_title') or row['description']]))
+        if reading.get('scripture'):
+            self.paragraph('Библейские ссылки',self.heading)
+            for row in reading['scripture']:
+                self.metadata_line(' — '.join(filter(None,[row['reference'],row.get('translation'),source_label(row.get('source_id'))])))
+                if row.get('verified') is True and row.get('excerpt') and row.get('translation') and row.get('source_id') in sources:
+                    self.metadata_line('Проверенный текст: '+row['excerpt'],self.note)
+        if reading.get('patristic'):
+            self.paragraph('Святоотеческие ссылки',self.heading)
+            for row in reading['patristic']:
+                if row['source_id'] not in sources:continue
+                self.metadata_line(' — '.join([source_label(row['source_id']),row['locator'],'Прямая цитата' if row['mode']=='quote' else 'Пересказ']))
+        if bibliography:
+            self.paragraph('Источники и литература',self.heading)
+            for index,source in enumerate(bibliography,1):
+                value=' — '.join(filter(None,[(source.get('work_author') or {}).get('name'),source.get('work_title'),source.get('edition'),source['description'],source.get('archive_reference'),source.get('url')]))
+                self.metadata_line(f'{index}. '+value)
+
     def append_article(self,item,canonical,html,cover):
         # A course can contain the same footnote IDs in different articles.
         self.notes={};self.definitions={}
@@ -336,12 +371,10 @@ class PdfRenderer:
         if version is not None:self.paragraph(f'Опубликованная версия {version}',self.small)
         if meta.get('abstract'):self.paragraph(escape(meta['abstract']))
         if cover:self.image(*cover)
+        if (meta.get('reading_context') or {}).get('spoiler_warning'):
+            self.paragraph('Внимание: материал содержит спойлеры.',self.heading)
         self.content(html)
-        if meta.get('bibliography'):
-            self.paragraph('Источники и литература',self.heading)
-            for index,source in enumerate(meta['bibliography'],1):
-                value=' — '.join(filter(None,[source['description'],source.get('archive_reference'),source.get('url')]))
-                self.paragraph(f'{index}. '+escape(value))
+        self.reading_references(meta)
         attachments=(meta.get('reading_context') or {}).get('attachments',[])
         if attachments:
             from urllib.parse import urlsplit,quote

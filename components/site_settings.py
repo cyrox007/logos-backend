@@ -34,9 +34,11 @@ def read_settings(db, *, public=False):
     logo=db.execute(select(LOGO.c.id,LOGO.c.alt_text,LOGO.c.source_asset_id).where(LOGO.c.site_id==1)).one_or_none()
     if public:
         visible = {row['slug'] for row in list_info_pages(db, public=True)}
+        from components.editorial_collections import public_collections
+        projects={row['slug'] for row in public_collections(db)} if any(row['path'].startswith('/projects/') for key in ('menu','footer_menu') for row in values[key] or []) else set()
         for key in ('menu','footer_menu'):
             if values[key] is not None:
-                values[key] = [row for row in values[key] if not row['path'].startswith('/info/') or row['path'][6:] in visible]
+                values[key] = [row for row in values[key] if (not row['path'].startswith('/info/') or row['path'][6:] in visible) and (not row['path'].startswith('/projects/') or row['path'][10:] in projects)]
         from components.editorial_relationships import public_targets
         result={key: values[key] for key in PUBLIC_KEYS}
         result['featured_materials']=public_targets(db,values['home_featured_ids'])
@@ -60,8 +62,9 @@ def _menu(value):
         if not isinstance(row,dict) or set(row)!={'label','path'}:
             raise ValueError('Некорректная ссылка меню')
         path=row['path']
-        if not isinstance(path,str) or not (path in {'/','/catalog','/materials','/dictionary','/#principles'} or
-                (path.startswith('/info/') and _SLUG.fullmatch(path[6:]) and len(path)<=126)):
+        if not isinstance(path,str) or not (path in {'/','/catalog','/materials','/dictionary','/sources','/#principles'} or
+                (path.startswith('/info/') and _SLUG.fullmatch(path[6:]) and len(path)<=126) or
+                (path.startswith('/projects/') and _SLUG.fullmatch(path[10:]) and len(path)<=110)):
             raise ValueError('Допустимы только внутренние страницы')
         result.append({'label':plain(row['label'],70,required=True),'path':path})
     if len({r['path'] for r in result}) != len(result):

@@ -1,13 +1,15 @@
 """Editor-only registry; publication snapshots never dereference mutable records."""
 import json
+from datetime import date
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import Integer, Uuid, column, insert, select, table, update
+from sqlalchemy import Boolean, Integer, Uuid, column, insert, select, table, update
 
 AUTHORS = table('editorial_authors', column('id', Uuid), column('name'), column('biography'), column('version', Integer))
-SOURCES = table('editorial_sources', column('id', Uuid), column('description'), column('url'), column('archive_reference'), column('version', Integer))
-REGISTRIES = {'authors': AUTHORS, 'sources': SOURCES}
+SOURCES = table('editorial_sources', column('id', Uuid), column('description'), column('url'), column('archive_reference'), column('version', Integer),column('author_id',Uuid),column('work_title'),column('edition'))
+PUBLICATION_TYPES = table('editorial_publication_types', column('id', Uuid), column('name'), column('review_date_applicable', Boolean), column('version', Integer))
+REGISTRIES = {'authors': AUTHORS, 'sources': SOURCES, 'publication-types': PUBLICATION_TYPES, 'collections': None, 'works':None}
 PAGE_SIZE = 50
 # Shared UTF-8 limit for serialized lifecycle metadata; raw HTTP envelope
 # is subject to the same limit, including escaping, keys and version fields.
@@ -47,11 +49,18 @@ def parse_id(value):
 
 
 def _payload(row):
-    return {**row, 'id': str(row['id'])}
+    return {key:str(value) if isinstance(value,UUID) else value for key,value in row.items()}
 
 
 def list_registry(session, kind, before=None):
-    registry = REGISTRIES[kind]
+    if kind=='collections':
+        from components.editorial_collections import COLLECTIONS
+        registry=COLLECTIONS
+    elif kind=='works':
+        from components.editorial_reading_context import WORKS
+        registry=WORKS
+    else:
+        registry = REGISTRIES[kind]
     q = select(registry).order_by(registry.c.id).limit(PAGE_SIZE + 1)
     if before is not None:
         q = q.where(registry.c.id > parse_id(before))
@@ -65,12 +74,34 @@ class RegistryConflict(ValueError):
 
 
 def write_registry(session, kind, payload, identifier=None):
-    registry = REGISTRIES[kind]
-    fields = {'name','biography'} if kind == 'authors' else {'description','url','archive_reference'}
-    if not isinstance(payload, dict) or set(payload) != fields | ({'expected_version'} if identifier else set()):
+    if kind=='collections':
+        from components.editorial_collections import write_collection
+        return write_collection(session,payload,identifier)
+    if kind=='works':
+        from components.editorial_reading_context import WORKS,work_fields
+        registry=WORKS
+    else:
+        registry = REGISTRIES[kind]
+    fields = {'name','biography'} if kind == 'authors' else {'name','review_date_applicable'} if kind == 'publication-types' else {'title','kind','year','genre','creators','characters','questions'} if kind=='works' else {'description','url','archive_reference'}
+    mandatory=fields | ({'expected_version'} if identifier else set())
+    optional={'author_id','work_title','edition'} if kind=='sources' else set()
+    if not isinstance(payload, dict) or not mandatory <= set(payload) <= mandatory|optional or (set(payload)&optional and not optional<=set(payload)):
         raise ValueError('Некорректные поля справочника')
-    values = ({'name':plain(payload['name'],255,required=True), 'biography':plain(payload['biography'],4000)} if kind == 'authors' else
-        {'description':plain(payload['description'],1000,required=True), 'url':safe_url(payload['url']), 'archive_reference':plain(payload['archive_reference'],1000)})
+    if kind == 'works':
+        values=work_fields(payload)
+    elif kind == 'publication-types':
+        if type(payload['review_date_applicable']) is not bool:
+            raise ValueError('Укажите применимость даты проверки')
+        values = {'name':plain(payload['name'],100,required=True), 'review_date_applicable':payload['review_date_applicable']}
+    else:
+        values = ({'name':plain(payload['name'],255,required=True), 'biography':plain(payload['biography'],4000)} if kind == 'authors' else
+            {'description':plain(payload['description'],1000,required=True), 'url':safe_url(payload['url']), 'archive_reference':plain(payload['archive_reference'],1000)})
+    if kind=='sources' and 'author_id' in payload:
+        author=payload['author_id']
+        if author is not None:
+            author=parse_id(author)
+            if session.scalar(select(AUTHORS.c.id).where(AUTHORS.c.id==author)) is None:raise ValueError('Автор не найден')
+        values.update(author_id=author,work_title=plain(payload['work_title'],500),edition=plain(payload['edition'],1000))
     if identifier is None:
         row = session.execute(insert(registry).values(id=uuid4(), version=1, **values).returning(*registry.c)).mappings().one()
     else:
@@ -102,6 +133,13 @@ def _ordered_snapshots(session, registry, values, limit, current=(), refresh=Non
         if str(row['id']) in refresh and row['version'] != refresh[str(row['id'])]:
             raise RegistryConflict('Запись справочника уже изменена')
         result[row['id']] = {k:v for k,v in _payload(dict(row)).items() if k != 'version'}
+        if registry is SOURCES:
+            snapshot=result[row['id']]
+            if row.get('author_id'):
+                author=session.execute(select(AUTHORS).where(AUTHORS.c.id==row['author_id'])).mappings().one()
+                snapshot['work_author']={k:v for k,v in _payload(dict(author)).items() if k!='version'}
+            for key in ('author_id','work_title','edition'):
+                if not snapshot.get(key):snapshot.pop(key,None)
     if len(result) != len(ids):
         raise ValueError('Запись справочника не найдена')
     return [result[uid] for uid in ids]
@@ -109,7 +147,7 @@ def _ordered_snapshots(session, registry, values, limit, current=(), refresh=Non
 
 def snapshot_metadata(session, payload, current=None, publication_id=None):
     required = {'author_ids','abstract','keywords','source_ids'}
-    if not isinstance(payload, dict) or not required <= payload.keys() <= required | {'author_refresh','source_refresh','relationships'}:
+    if not isinstance(payload, dict) or not required <= payload.keys() <= required | {'author_refresh','source_refresh','relationships','additional_category_ids','classification','reading_context'}:
         raise ValueError('Некорректные метаданные')
     if len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')) > MAX_METADATA_BYTES:
         raise ValueError('Превышен допустимый объём метаданных в UTF-8')
@@ -127,4 +165,61 @@ def snapshot_metadata(session, payload, current=None, publication_id=None):
         result['relationships'] = snapshot_relationships(session, payload['relationships'], (current or {}).get('relationships'), publication_id)
     elif current and 'relationships' in current:
         result['relationships'] = current['relationships']
+    if 'additional_category_ids' in payload:
+        from components.editorial_drafts import CATEGORY
+        values=payload['additional_category_ids']
+        if not isinstance(values,list) or len(values)>24:
+            raise ValueError('Не более 24 дополнительных рубрик')
+        ids=[parse_id(value) for value in values]
+        if len(set(ids))!=len(ids):
+            raise ValueError('Рубрика повторяется')
+        rows=set(session.scalars(select(CATEGORY.c.id).where(CATEGORY.c.id.in_(ids)).with_for_update(read=True,key_share=True))) if ids else set()
+        if rows!=set(ids):
+            raise ValueError('Рубрика не найдена')
+        result['additional_category_ids']=[str(uid) for uid in ids]
+    elif current and 'additional_category_ids' in current:
+        result['additional_category_ids']=current['additional_category_ids']
+    if 'classification' in payload:
+        result['classification']=snapshot_classification(session,payload['classification'],(current or {}).get('classification'),result['bibliography'])
+    elif current and 'classification' in current:
+        previous=current['classification']
+        if previous.get('origin_source_id') and not any(row['id']==previous['origin_source_id'] for row in result['bibliography']):
+            raise ValueError('Сначала измените источник происхождения')
+        result['classification']=previous
+    if 'reading_context' in payload:
+        from components.editorial_reading_context import snapshot_context
+        result['reading_context']=snapshot_context(session,payload['reading_context'],(current or {}).get('reading_context'),result['bibliography'])
+    elif current and 'reading_context' in current:
+        old=current['reading_context'];valid={row['id']:row for row in result['bibliography']}
+        if any(row.get('source_id') and row['source_id'] not in valid for row in old.get('scripture',[])+old.get('patristic',[])) or any(not valid[row['source_id']].get('work_title') or not valid[row['source_id']].get('author_id') for row in old.get('patristic',[])):
+            raise ValueError('Сначала измените связанные цитаты')
+        result['reading_context']=old
     return result
+
+
+def snapshot_classification(session,payload,current,bibliography):
+    if not isinstance(payload,dict) or set(payload)!={'publication_type_id','origin','origin_source_id','checked_on'}:
+        raise ValueError('Некорректный тип или происхождение')
+    raw=payload['publication_type_id']
+    publication_type=None
+    if raw is not None:
+        uid=parse_id(raw)
+        previous=(current or {}).get('publication_type')
+        if previous and previous['id']==raw:
+            publication_type=previous
+        else:
+            row=session.execute(select(PUBLICATION_TYPES).where(PUBLICATION_TYPES.c.id==uid)).mappings().one_or_none()
+            if row is None:
+                raise ValueError('Тип материала не найден')
+            publication_type={k:v for k,v in _payload(dict(row)).items() if k!='version'}
+    origin=payload['origin']
+    if origin not in ('unspecified','author','archive'):
+        raise ValueError('Некорректное происхождение')
+    source_id=payload['origin_source_id']
+    if source_id is not None and (origin!='archive' or str(parse_id(source_id)) not in {row['id'] for row in bibliography}):
+        raise ValueError('Выберите источник из библиографии архивного материала')
+    checked=payload['checked_on']
+    if checked is not None:
+        if not publication_type or not publication_type['review_date_applicable'] or not isinstance(checked,str) or len(checked)!=10 or date.fromisoformat(checked).isoformat()!=checked:
+            raise ValueError('Некорректная дата проверки актуальности')
+    return {'publication_type':publication_type,'origin':origin,'origin_source_id':source_id,'checked_on':checked}

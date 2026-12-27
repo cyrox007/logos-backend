@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, select, table, tuple_, update
+from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, or_, select, table, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from components.editorial_metadata import snapshot_metadata
 from sqlalchemy.orm import Session
@@ -168,7 +168,7 @@ def _editor_publication_list(
     elif status != "all":
         q = q.where({"draft": draft, "published": public, "withdrawn": withdrawn, "archived": archived}[status])
     if category_id is not None:
-        q = q.where(pub.draft_category_id == category_id)
+        q = q.where(or_(pub.draft_category_id == category_id, case((history, rev.editorial_metadata),else_=pub.editorial_metadata).cast(JSONB).contains({'additional_category_ids':[str(category_id)]})))
     if publication_id is not None:
         q = q.where(pub.id == publication_id)
     if owner_uid is not None:

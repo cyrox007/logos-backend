@@ -1,6 +1,6 @@
 from fastapi import FastAPI, APIRouter, status
 from handlers.main import handlers
-from components.publication_pdf import get_public_pdf
+from components.publication_pdf import get_public_pdf,get_public_course_pdf
 
 
 def install(app: FastAPI, *, frontend_hosted=False):
@@ -54,4 +54,12 @@ def install(app: FastAPI, *, frontend_hosted=False):
     router.add_api_route("/api/public/v1/sites/logos/categories/{category_id}/cover/{image_id}", methods=["GET","HEAD"], endpoint=handlers.get_public_category_cover)
     router.add_api_route('/api/public/v1/sites/logos/publications/{slug}/pdf',
                          methods=['GET'], endpoint=get_public_pdf)
+    router.add_api_route('/api/public/v1/sites/logos/collections',methods=['GET','HEAD'],endpoint=handlers.get_public_collections)
+    router.add_api_route('/api/public/v1/sites/logos/collections/{slug}',methods=['GET','HEAD'],endpoint=handlers.get_public_collection)
+    router.add_api_route('/api/public/v1/sites/logos/works/{identifier}',methods=['GET','HEAD'],endpoint=handlers.get_public_work)
+    router.add_api_route('/api/public/v1/sites/logos/sources',methods=['GET','HEAD'],endpoint=handlers.get_public_sources)
+    router.add_api_route('/api/public/v1/sites/logos/sources/{identifier}',methods=['GET','HEAD'],endpoint=handlers.get_public_source)
+    router.add_api_route('/api/public/v1/sites/logos/scripture-books',methods=['GET','HEAD'],endpoint=handlers.get_public_scripture_books)
+    router.add_api_route('/api/public/v1/sites/logos/publications/{slug}/attachments/{asset_id}',methods=['GET','HEAD'],endpoint=handlers.get_public_attachment)
+    router.add_api_route('/api/public/v1/sites/logos/collections/{slug}/pdf',methods=['GET'],endpoint=get_public_course_pdf)
     app.include_router(router)

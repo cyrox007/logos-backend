@@ -3,6 +3,7 @@
 No network fetching, editor/private assets, external HTML renderer or temporary files.
 """
 from dataclasses import dataclass, field
+from contextlib import nullcontext
 from html import escape
 from html.parser import HTMLParser
 from io import BytesIO
@@ -148,12 +149,12 @@ def _citation(item, canonical):
         f'Версия {version}.' if version is not None else '',canonical]))
 
 
-def _load_snapshot(slug,expected_version,deadline):
+def _load_snapshot(slug,expected_version,deadline,db=None):
     from handlers.main import handlers as api
     from handlers.main.public_pages import article_path,site_origin
     if not slug or len(slug)>255:
         raise PdfNotFound
-    with api._public_db() as db:
+    with (api._public_db() if db is None else nullcontext(db)) as db:
         row=db.execute(select(api.PUBLICATION).where(*api._published_filter(),api.PUBLICATION.c.slug==slug)).mappings().one_or_none()
         if row is None:
             raise PdfNotFound
@@ -202,6 +203,7 @@ class PdfRenderer:
         from reportlab.lib.styles import ParagraphStyle
         from reportlab.lib.units import mm
         self.deadline=deadline;self.images=images;self.story=[];self.notes={};self.definitions={};self.image_cache={}
+        self.metadata_chars=0
         self.available=168*mm; self.max_image_height=170*mm
         self.normal=ParagraphStyle('Body',fontName='Logos',fontSize=10.4,leading=15.0,spaceAfter=7,splitLongWords=True)
         self.title=ParagraphStyle('Title',parent=self.normal,fontName='Logos-Bold',fontSize=20,leading=26,spaceAfter=12,keepWithNext=True)
@@ -324,11 +326,43 @@ class PdfRenderer:
             for identifier,number in self.notes.items():
                 self.paragraph(f'[{number}] '+self.inline(self.definitions[identifier]),self.note)
 
-    def build(self,item,canonical,html,cover):
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.units import mm
-        from reportlab.platypus import SimpleDocTemplate
-        from reportlab.platypus.doctemplate import LayoutError
+    def metadata_line(self,value,style=None):
+        # Bound the extra structured text across the whole document, including courses.
+        self.metadata_chars+=len(value)
+        if self.metadata_chars>MAX_TEXT:
+            raise PdfLimit('Сведения об источниках превышают допустимый объём PDF')
+        self.paragraph(escape(value),style)
+
+    def reading_references(self,meta):
+        # Sources and excerpts are from this exact published article snapshot,
+        # never from current registry entries or an external scripture corpus.
+        reading=meta.get('reading_context') or {}
+        bibliography=meta.get('bibliography') or []
+        sources={row['id']:(index,row) for index,row in enumerate(bibliography,1)}
+        def source_label(identifier):
+            if identifier not in sources:return ''
+            index,row=sources[identifier]
+            return ' — '.join(filter(None,[f'Источник [{index}]', (row.get('work_author') or {}).get('name'),row.get('work_title') or row['description']]))
+        if reading.get('scripture'):
+            self.paragraph('Библейские ссылки',self.heading)
+            for row in reading['scripture']:
+                self.metadata_line(' — '.join(filter(None,[row['reference'],row.get('translation'),source_label(row.get('source_id'))])))
+                if row.get('verified') is True and row.get('excerpt') and row.get('translation') and row.get('source_id') in sources:
+                    self.metadata_line('Проверенный текст: '+row['excerpt'],self.note)
+        if reading.get('patristic'):
+            self.paragraph('Святоотеческие ссылки',self.heading)
+            for row in reading['patristic']:
+                if row['source_id'] not in sources:continue
+                self.metadata_line(' — '.join([source_label(row['source_id']),row['locator'],'Прямая цитата' if row['mode']=='quote' else 'Пересказ']))
+        if bibliography:
+            self.paragraph('Источники и литература',self.heading)
+            for index,source in enumerate(bibliography,1):
+                value=' — '.join(filter(None,[(source.get('work_author') or {}).get('name'),source.get('work_title'),source.get('edition'),source['description'],source.get('archive_reference'),source.get('url')]))
+                self.metadata_line(f'{index}. '+value)
+
+    def append_article(self,item,canonical,html,cover):
+        # A course can contain the same footnote IDs in different articles.
+        self.notes={};self.definitions={}
         meta=item.get('editorial_metadata') or {}
         authors=', '.join(a['name'] for a in meta.get('authors',[]))
         version=item.get('published_version')
@@ -337,15 +371,27 @@ class PdfRenderer:
         if version is not None:self.paragraph(f'Опубликованная версия {version}',self.small)
         if meta.get('abstract'):self.paragraph(escape(meta['abstract']))
         if cover:self.image(*cover)
+        if (meta.get('reading_context') or {}).get('spoiler_warning'):
+            self.paragraph('Внимание: материал содержит спойлеры.',self.heading)
         self.content(html)
-        if meta.get('bibliography'):
-            self.paragraph('Источники и литература',self.heading)
-            for index,source in enumerate(meta['bibliography'],1):
-                value=' — '.join(filter(None,[source['description'],source.get('archive_reference'),source.get('url')]))
-                self.paragraph(f'{index}. '+escape(value))
+        self.reading_references(meta)
+        attachments=(meta.get('reading_context') or {}).get('attachments',[])
+        if attachments:
+            from urllib.parse import urlsplit,quote
+            self.paragraph('Приложения',self.heading)
+            origin=urlsplit(canonical);base=origin.scheme+'://'+origin.netloc+'/api/public/v1/sites/logos/publications/'+quote(item['slug'],safe='')+'/attachments/'
+            for entry in attachments:
+                path=base+quote(entry['asset_id'],safe='')
+                self.paragraph('<link href="'+escape(path,quote=True)+'">'+escape(entry['name'])+'</link> — '+escape(entry['description'])+' ('+escape(entry['mime_type'])+', '+str(entry['size_bytes'])+' Б)')
         self.paragraph('Как цитировать материал',self.heading)
         self.paragraph(escape(_citation(item,canonical)),self.small)
-        target=BoundedBytes();doc=SimpleDocTemplate(target,pagesize=A4,leftMargin=18*mm,rightMargin=18*mm,topMargin=18*mm,bottomMargin=18*mm,title=item['title'],author=authors,subject=canonical,pageCompression=1)
+
+    def finish(self,title,authors,canonical):
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm
+        from reportlab.platypus import SimpleDocTemplate
+        from reportlab.platypus.doctemplate import LayoutError
+        target=BoundedBytes();doc=SimpleDocTemplate(target,pagesize=A4,leftMargin=18*mm,rightMargin=18*mm,topMargin=18*mm,bottomMargin=18*mm,title=title,author=authors,subject=canonical,pageCompression=1)
         def page(canvas,document):
             _check(self.deadline)
             if document.page>MAX_PAGES:raise PdfLimit('PDF превышает допустимое число страниц')
@@ -354,6 +400,26 @@ class PdfRenderer:
         except LayoutError as exc:raise PdfLimit('Слишком сложная структура для печатного PDF') from exc
         _check(self.deadline)
         return target.getvalue()
+
+    def build(self,item,canonical,html,cover):
+        self.append_article(item,canonical,html,cover)
+        authors=', '.join(a['name'] for a in (item.get('editorial_metadata') or {}).get('authors',[]))
+        return self.finish(item['title'],authors,canonical)
+
+    def build_course(self,item,canonical,chapters):
+        from reportlab.platypus import PageBreak
+        self.paragraph(escape(item['title']),self.title)
+        self.paragraph('Учебное пособие',self.heading)
+        if item['description']:self.paragraph(escape(item['description']))
+        self.paragraph(escape(canonical),self.small)
+        self.story.append(PageBreak());self.paragraph('Оглавление',self.title)
+        for index,(section,chapter,url,html,cover) in enumerate(chapters,1):
+            if index==1 or section!=chapters[index-2][0]:self.paragraph(escape(section),self.heading)
+            self.paragraph(f'{index}. <link href="'+escape(url,quote=True)+'">'+escape(chapter['title'])+'</link>')
+        for index,(section,chapter,url,html,cover) in enumerate(chapters,1):
+            self.story.append(PageBreak());self.paragraph(f'Глава {index}. '+escape(section),self.small)
+            self.append_article(chapter,url,html,cover)
+        return self.finish(item['title'],'',canonical)
 
 
 def _render_worker(connection,item,canonical,html,images,cover,seconds):
@@ -364,7 +430,8 @@ def _render_worker(connection,item,canonical,html,images,cover,seconds):
     sys.addaudithook(no_network)
     try:
         _fonts()
-        content=PdfRenderer(monotonic()+seconds,images).build(item,canonical,html,cover)
+        renderer=PdfRenderer(monotonic()+seconds,images)
+        content=renderer.build_course(item,canonical,html) if isinstance(html,list) else renderer.build(item,canonical,html,cover)
         connection.send_bytes(b'PDF:'+content)
     except PdfLimit as exc:
         connection.send_bytes(b'LIMIT:'+str(exc).encode('utf-8'))
@@ -433,3 +500,32 @@ def get_public_pdf(request:Request,slug:str):
     version=item.get('published_version')
     if version is not None:name+=f'-v{version}'
     return Response(content,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}.pdf"','Cache-Control':'no-store, private','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'})
+
+
+def get_public_course_pdf(request:Request,slug:str):
+    from handlers.main import handlers as api
+    from handlers.main.public_pages import site_origin
+    from components.editorial_collections import public_collection
+    from urllib.parse import quote
+    if request.query_params.multi_items():return _error(422,'Некорректные параметры PDF')
+    if not _SLOT.acquire(blocking=False):return _error(429,'Подготовка PDF занята',**{'Retry-After':'3'})
+    try:
+        deadline=monotonic()+MAX_SECONDS;chapters=[];images={};size=0
+        with api._public_db() as db:
+            item=public_collection(db,slug)
+            if not item or item['kind']!='course':raise PdfNotFound
+            if sum(len(section['items']) for section in item['sections'])>24:raise PdfLimit('Не более 24 глав в одной выгрузке')
+            for section in item['sections']:
+                for target in section['items']:
+                    chapter,url,html,blobs,cover=_load_snapshot(target['slug'],None,deadline,db=db)
+                    size+=len(html.encode('utf-8'));images.update(blobs)
+                    if size>MAX_HTML_BYTES or sum(len(blob[0]) for blob in images.values())>MAX_IMAGE_BYTES:raise PdfLimit('Пособие превышает допустимый объём PDF')
+                    chapters.append((section['title'],chapter,url,html,cover));_check(deadline)
+        if not chapters:raise PdfNotFound
+        canonical=site_origin()+'/projects/'+quote(item['slug'],safe='')
+        content=_render_bounded(item,canonical,chapters,images,None,deadline)
+    except PdfNotFound:return _error(404,'Пособие или опубликованные главы не найдены')
+    except (PdfLimit,DraftImageInvalid) as exc:return _error(422,str(exc))
+    except (PdfUnavailable,SQLAlchemyError,ImportError):return _error(503,'PDF временно недоступен')
+    finally:_SLOT.release()
+    return Response(content,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{item["slug"]}.pdf"','Cache-Control':'no-store, private','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'})

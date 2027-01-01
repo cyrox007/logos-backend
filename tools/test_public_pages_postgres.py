@@ -50,6 +50,112 @@ class PublicPagesHTTPContract(TestCase):
         self.assertIsNone(_cover(row|{'cover_image':{'url':'/api/editor/media/private/preview'}},origin))
         self.assertIsNone(_cover(row|{'cover_image':{'url':'https://example.test/cover.png'}},origin))
 
+    def test_root_rubric_menu_uses_public_taxonomy_in_settings_and_html(self):
+        target=make_url(_DSN)
+        self.assertEqual(target.host,'127.0.0.1')
+        self.assertTrue(target.database.endswith('_test'))
+        self.assertEqual(urlsplit(_ORIGIN).hostname,target.host)
+        self.assertEqual(urlsplit(_ORIGIN).scheme,'https')
+        engine=create_engine(target)
+        self.addCleanup(engine.dispose)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        suffix=uuid4().hex; first,second,child,hidden=uuid4(),uuid4(),uuid4(),uuid4()
+        first_slug='a-'+suffix; second_slug='b-'+suffix; child_slug='child-'+suffix; hidden_slug='hidden-'+suffix
+        old_slug='old-'+suffix; renamed_slug='renamed-'+suffix
+        info_id,hidden_info_id,course_id,project_id,hidden_project_id=[uuid4() for _ in range(5)]
+        info_slug='info-'+suffix; hidden_info_slug='private-'+suffix
+        course_slug='course-'+suffix; project_slug='project-'+suffix; hidden_project_slug='private-project-'+suffix
+        with engine.begin() as conn:
+            original=conn.execute(text('SELECT values FROM site_settings WHERE id=1')).scalar_one()
+            for uid,slug,title,parent,visible,order in [
+                (second,second_slug,'Вторая рубрика',None,True,-10000),
+                (first,first_slug,'Первая <рубрика>',None,True,-10000),
+                (child,child_slug,'Подрубрика',first,True,-10000),
+                (hidden,hidden_slug,'Скрытая рубрика',None,False,-10000),
+            ]:
+                conn.execute(text('INSERT INTO categories(id,slug,title,parent_id,is_visible,sort_order) VALUES(:id,:slug,:title,:parent,:visible,:order)'),dict(id=uid,slug=slug,title=title,parent=parent,visible=visible,order=order))
+            conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),dict(slug=old_slug,id=first))
+            for uid,slug,visible in [(info_id,info_slug,True),(hidden_info_id,hidden_info_slug,False)]:
+                conn.execute(text("INSERT INTO pages(id,slug,title,is_published) VALUES(:id,:slug,'Информация стенда',:visible)"),dict(id=uid,slug=slug,visible=visible))
+            for uid,slug,kind,visible in [(course_id,course_slug,'course',True),(project_id,project_slug,'project',True),(hidden_project_id,hidden_project_slug,'project',False)]:
+                conn.execute(text("INSERT INTO editorial_collections(id,slug,title,description,kind,sort_order,is_visible,sections,version) VALUES(:id,:slug,'Подборка стенда','',:kind,0,:visible,'[]'::jsonb,1)"),dict(id=uid,slug=slug,kind=kind,visible=visible))
+        def cleanup():
+            with engine.begin() as conn:
+                conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb) WHERE id=1'),dict(data=json.dumps(original)))
+                for uid in (course_id,project_id,hidden_project_id): conn.execute(text('DELETE FROM editorial_collections WHERE id=:id'),dict(id=uid))
+                for uid in (info_id,hidden_info_id): conn.execute(text('DELETE FROM pages WHERE id=:id'),dict(id=uid))
+                conn.execute(text('DELETE FROM category_slug_aliases WHERE category_id=:id'),dict(id=first))
+                for uid in (child,first,second,hidden): conn.execute(text('DELETE FROM categories WHERE id=:id'),dict(id=uid))
+        self.addCleanup(cleanup)
+        def configure(menu,footer=None):
+            with engine.begin() as conn:
+                conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb) WHERE id=1'),dict(data=json.dumps({**original,'menu':menu,'footer_menu':footer})))
+        def call(path,status=200,headers=None):
+            try:
+                result=opener.open(Request(_ORIGIN+path,headers=headers or {}),timeout=7)
+            except HTTPError as exc: result=exc
+            with result:
+                body=result.read();self.assertEqual(result.status,status,body[:300]);return body,result.headers
+        def settings(headers=None):
+            body,h=call('/api/public/v1/sites/logos/settings',headers=headers)
+            return json.loads(body)['settings'],h
+        def html_menu(path):
+            body,_=call(path)
+            class MainNav(HTMLParser):
+                def __init__(self): super().__init__();self.in_nav=False;self.count=0;self.links=[];self.item=None
+                def handle_starttag(self,tag,attrs):
+                    attrs=dict(attrs)
+                    if tag=='nav' and attrs.get('aria-label')=='Основная навигация': self.in_nav=True;self.count+=1
+                    if self.in_nav and tag=='a': self.item={'path':attrs['href'],'label':''}
+                def handle_data(self,value):
+                    if self.item is not None: self.item['label']+=value
+                def handle_endtag(self,tag):
+                    if tag=='a' and self.item is not None: self.links.append(self.item);self.item=None
+                    if tag=='nav' and self.in_nav: self.in_nav=False
+            nav=MainNav();nav.feed(body.decode());self.assertEqual(nav.count,1);return nav.links
+        categories=json.loads(call('/api/public/v1/sites/logos/categories')[0])['items']
+        roots=[{'label':r['title'],'path':'/catalog/'+r['slug']} for r in categories if r['parent_id'] is None]
+        # Visible empty categories intentionally participate, using existing public catalog policy.
+        self.assertLess(roots.index({'label':'Первая <рубрика>','path':'/catalog/'+first_slug}),roots.index({'label':'Вторая рубрика','path':'/catalog/'+second_slug}))
+        self.assertNotIn('/catalog/'+hidden_slug,[r['path'] for r in roots])
+        self.assertNotIn('/catalog/'+child_slug,[r['path'] for r in roots])
+        defaults=[{'label':'Главная','path':'/'},{'label':'Каталог знаний','path':'/catalog'},{'label':'Словарь','path':'/dictionary'},{'label':'Источники','path':'/sources'},{'label':'О проекте','path':'/#principles'}]
+        configure(None)
+        current,h=settings()
+        self.assertEqual(current['menu'],defaults+roots)
+        self.assertIsNone(current['footer_menu'])
+        self.assertEqual(html_menu('/'),defaults+roots)
+        self.assertEqual(html_menu('/materials'),defaults+roots)
+        # Preserve default route behavior, real alias redirects and custom menu/filter policy.
+        _,redirect=call('/catalog/'+old_slug,301);self.assertEqual(redirect['Location'],'/catalog/'+first_slug)
+        call('/catalog/'+hidden_slug,404)
+        call('/catalog/'+child_slug,200)
+        custom=[{'label':'Каталог','path':'/catalog'},{'label':'Информация','path':'/info/'+info_slug},{'label':'Курс','path':'/projects/'+course_slug},{'label':'Проект','path':'/projects/'+project_slug}]
+        footer=[{'label':'О нас','path':'/info/'+info_slug}]
+        persisted=custom+[{'label':'Не публиковать','path':'/info/'+hidden_info_slug},{'label':'Не публиковать','path':'/projects/'+hidden_project_slug}]
+        # Old/raw stored category links cannot create duplicates or expose a hidden/subrubric.
+        persisted += [{'label':'Старый адрес','path':'/catalog/'+slug} for slug in (old_slug,first_slug,child_slug,hidden_slug)]
+        configure(persisted,footer)
+        current,h=settings();self.assertEqual(current['menu'],custom+roots);self.assertEqual(current['footer_menu'],footer)
+        self.assertEqual(html_menu('/catalog/'+first_slug),custom+roots)
+        # Auth header cannot change the public read-only response; settings row remains unmodified.
+        other,_=settings({'Cookie':'__Secure-logos-editor=synthetic-invalid'});self.assertEqual(other,current)
+        with engine.begin() as conn:
+            self.assertEqual(conn.execute(text('SELECT values FROM site_settings WHERE id=1')).scalar_one()['menu'],persisted)
+            conn.execute(text('UPDATE categories SET slug=:slug,title=:title WHERE id=:id'),dict(slug=renamed_slug,title='Новое название',id=first))
+            conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),dict(slug=first_slug,id=first))
+            conn.execute(text('UPDATE categories SET is_visible=false WHERE id=:id'),dict(id=second))
+        fresh,fresh_headers=settings()
+        self.assertNotEqual(h['ETag'],fresh_headers['ETag'])
+        self.assertIn({'label':'Новое название','path':'/catalog/'+renamed_slug},fresh['menu'])
+        for slug in (first_slug,second_slug,old_slug,child_slug,hidden_slug): self.assertNotIn('/catalog/'+slug,[row['path'] for row in fresh['menu']])
+        self.assertEqual(html_menu('/materials'),fresh['menu'])
+        _,redirect=call('/catalog/'+first_slug,301);self.assertEqual(redirect['Location'],'/catalog/'+renamed_slug)
+        configure([],footer)
+        only_roots,_=settings()
+        self.assertTrue(only_roots['menu']);self.assertTrue(all(r['path'].startswith('/catalog/') for r in only_roots['menu']))
+        self.assertEqual(html_menu('/'),only_roots['menu'])
+
     def test_real_canonical_statuses_prerender_and_index(self):
         target=make_url(_DSN)
         self.assertEqual(target.host,'127.0.0.1')

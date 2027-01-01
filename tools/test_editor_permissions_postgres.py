@@ -29,6 +29,7 @@ class RoleContract(TestCase):
         self.addCleanup(engine.dispose)
         prefix = uuid4().hex[:12]
         admin, legacy = uuid4(), uuid4()
+        menu_root, menu_hidden = uuid4(), uuid4()
         password = "stand-only-test-passphrase"
         ids = [admin, legacy]
         with Session(engine) as db, db.begin():
@@ -39,12 +40,15 @@ class RoleContract(TestCase):
                            999,'fixture','offline',now(),false)"""),
                            {"id": uid, "phone": str(uid), "email": f"{uid}@example.test"})
                 db.execute(text("INSERT INTO editor_grants(user_uid) VALUES(:uid)"), {"uid": uid})
+            for uid, slug, visible in [(menu_root, prefix+'-rubric', True), (menu_hidden, prefix+'-hidden', False)]:
+                db.execute(text("INSERT INTO categories(id,slug,title,is_visible) VALUES(:id,:slug,'Рубрика стенда',:visible)"), {"id":uid,"slug":slug,"visible":visible})
             bootstrap_admin(db, admin)
             admin_token = issue_after_verified_login(db, admin)
             legacy_token = issue_after_verified_login(db, legacy)
         def cleanup():
             with engine.begin() as conn:
                 conn.execute(text("DELETE FROM pages WHERE slug=:prefix"), {"prefix":prefix})
+                conn.execute(text("DELETE FROM categories WHERE id=ANY(:ids)"), {"ids":[menu_root,menu_hidden]})
                 conn.execute(text("DELETE FROM publications WHERE slug LIKE :prefix"), {"prefix": prefix+"-%"})
                 conn.execute(text("DELETE FROM editor_admin_audit WHERE actor_uid=ANY(:ids) OR target_uid=ANY(:ids)"), {"ids": ids})
                 conn.execute(text("DELETE FROM users WHERE uid=ANY(:ids)"), {"ids": ids})
@@ -103,9 +107,10 @@ class RoleContract(TestCase):
         call("PUT","/settings",422,admin_token,{**settings_payload,"values":{**changed,"menu":[{"label":"Чужой сайт","path":"https://example.test/"}]}})
         _, saved=call("PUT","/settings",200,admin_token,settings_payload)
         call("PUT","/settings",409,admin_token,settings_payload)
-        def public(path, status):
+        def public(path, status, token=None):
+            headers={"Cookie":"__Secure-logos-editor="+token} if token else {}
             try:
-                result=opener.open(Request(origin+"/api/public/v1/sites/logos"+path),timeout=5)
+                result=opener.open(Request(origin+"/api/public/v1/sites/logos"+path,headers=headers),timeout=5)
             except HTTPError as exc:
                 result=exc
             with result:
@@ -114,7 +119,13 @@ class RoleContract(TestCase):
         exposed=public("/settings",200)["settings"]
         self.assertNotIn("editorial_review_required",exposed)
         self.assertEqual(exposed["site_name"],"Логос тест")
-        self.assertEqual(exposed["menu"],[])
+        root_links=[{"label":r["title"],"path":"/catalog/"+r["slug"]} for r in public("/categories",200)["items"] if r["parent_id"] is None]
+        self.assertIn({"label":"Рубрика стенда","path":"/catalog/"+prefix+"-rubric"},root_links)
+        self.assertNotIn("/catalog/"+prefix+"-hidden",[r["path"] for r in root_links])
+        self.assertEqual(exposed["menu"],root_links)
+        self.assertEqual(public("/settings",200,admin_token)["settings"],exposed)
+        self.assertEqual(public("/settings",200,legacy_token)["settings"],exposed)
+        self.assertEqual(call("GET","/settings",200,admin_token)[1]["values"]["menu"],changed["menu"])
         self.assertEqual(exposed["featured_materials"][0]["slug"],"stable-fixture")
         info={"slug":prefix,"title":"Информация","seo_title":"","seo_description":"","text":"Только синтетические данные","is_published":False,"expected_version":0}
         call("PUT","/pages",403,legacy_token,info)
@@ -122,7 +133,7 @@ class RoleContract(TestCase):
         public("/pages/"+prefix,404)
         _, published_page=call("PUT","/pages",200,admin_token,{**info,"expected_version":1,"is_published":True})
         self.assertEqual(public("/pages/"+prefix,200)["item"]["paragraphs"],[info["text"]])
-        self.assertEqual(public("/settings",200)["settings"]["menu"],changed["menu"])
+        self.assertEqual(public("/settings",200)["settings"]["menu"],changed["menu"]+root_links)
         call("PUT","/pages",409,admin_token,{**info,"expected_version":1})
         call("PUT","/pages",200,admin_token,{**info,"expected_version":2})
         public("/pages/"+prefix,404)

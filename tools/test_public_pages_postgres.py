@@ -156,6 +156,118 @@ class PublicPagesHTTPContract(TestCase):
         self.assertTrue(only_roots['menu']);self.assertTrue(all(r['path'].startswith('/catalog/') for r in only_roots['menu']))
         self.assertEqual(html_menu('/'),only_roots['menu'])
 
+    def test_public_shell_uses_public_brand_footer_and_native_search(self):
+        target=make_url(_DSN)
+        self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
+        self.assertEqual(urlsplit(_ORIGIN).hostname,target.host)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        engine=create_engine(target);self.addCleanup(engine.dispose)
+        with engine.begin() as conn:
+            saved=conn.execute(text('SELECT values FROM site_settings WHERE id=1')).scalar_one()
+            changed=saved|{'site_name':'Библиотека <стенд>', 'wordmark':'Логос <стенд>', 'tagline':'Редакция & архив',
+                           'footer_description':'Описание <стенд>', 'footer_title':'Подвал стенда', 'footer_credit':'Кредит стенда',
+                           'contact_email':'fixture@example.invalid', 'menu':[], 'footer_menu':[{'label':'Все материалы','path':'/materials'}]}
+            conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb) WHERE id=1'),{'data':json.dumps(changed)})
+        from io import BytesIO
+        from PIL import Image
+        from sqlalchemy.orm import Session
+        from components.editorial_media import prepare_editor_image,store_editor_image
+        from components.site_settings import change_logo,read_settings
+        logo_bytes=BytesIO();Image.new('RGB',(2,2)).save(logo_bytes,format='PNG')
+        with Session(engine) as db,db.begin():
+            self.assertIsNone(read_settings(db)['logo'])
+            logo_id=store_editor_image(db,prepare_editor_image(logo_bytes.getvalue(),'image/png','shell-fixture.png'))['id']
+            version=read_settings(db)['version']
+            change_logo(db,{'expected_version':version,'asset_id':logo_id,'confirm_public':True,'alt':'Логотип стенда'})
+            logo=read_settings(db,public=True)['logo_image']
+        def restore():
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM site_logo_snapshot WHERE site_id=1'))
+                conn.execute(text('DELETE FROM media_assets WHERE id=:uid'),{'uid':logo_id})
+                conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb), version=:version WHERE id=1'),{'data':json.dumps(saved),'version':version})
+        self.addCleanup(restore)
+        def read(path,status=200):
+            try:r=opener.open(Request(_ORIGIN+path),timeout=7)
+            except HTTPError as exc:r=exc
+            with r:self.assertEqual(r.status,status);return r.read().decode(),r.headers
+        for path in ('/','/catalog','/materials','/dictionary','/sources'):
+            document,_=read(path)
+            self.assertEqual(document.count('class="site-header"'),1)
+            self.assertEqual(document.count('class="footer"'),1)
+            self.assertEqual(document.count('class="site-shell public-prerender"'),1)
+            self.assertEqual(document.count('aria-label="Основная навигация"'),1)
+            self.assertIn('Логос &lt;стенд&gt;',document)
+            self.assertIn('Редакция &amp; архив',document)
+            self.assertEqual(document.count('class="site-header__brand-mark site-header__brand-image"'),1)
+            self.assertIn('src="'+logo['url']+'" alt="Логотип стенда"',document)
+            self.assertNotIn(logo_id,document)
+            self.assertIn('Описание &lt;стенд&gt;',document)
+            self.assertIn('mailto:fixture@example.invalid',document)
+            self.assertIn('aria-label="Навигация внизу страницы"><a href="/materials">Все материалы</a></nav>',document)
+            self.assertNotIn('Логос <стенд>',document)
+            self.assertEqual(len(HeadData(document).canonical),1)
+        home,_=read('/')
+        self.assertIn('<form action="/materials" method="get">',home)
+        self.assertIn('name="q"',home);self.assertIn('id="principles"',home)
+        query,headers=read('/materials?q=fixture')
+        self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow');self.assertIn('public-prerender',query)
+        missing,headers=read('/nonexistent-public-fixture',404)
+        self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow');self.assertNotIn('public-prerender',missing)
+
+    def test_visible_category_description_is_complete_and_separate_from_seo(self):
+        target=make_url(_DSN)
+        self.assertEqual(target.host,'127.0.0.1')
+        self.assertTrue(target.database.endswith('_test'))
+        self.assertEqual(urlsplit(_ORIGIN).hostname,target.host)
+        self.assertEqual(urlsplit(_ORIGIN).scheme,'https')
+        engine=create_engine(target)
+        self.addCleanup(engine.dispose)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        uid=uuid4(); slug='paragraphs-'+uid.hex
+        # Plain editorial text, not markup: three paragraphs and a suffix
+        # beyond the metadata limit; never copy real authored material.
+        text_value='Первый абзац. '+('Синтетическое предложение. '*24)+'\n\nВторой абзац <script>NO_EXECUTE</script>.\n\nТретий абзац. Последнее слово.'
+        self.assertGreater(len(text_value),500)
+        seo='Отдельное краткое поисковое описание'
+        with engine.begin() as conn:
+            conn.execute(text('INSERT INTO categories(id,slug,title,description,seo_description,is_visible) VALUES(:id,:slug,:title,:body,:seo,true)'),
+                         dict(id=uid,slug=slug,title='Рубрика стенда',body=text_value,seo=seo))
+        def cleanup():
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM categories WHERE id=:id'),dict(id=uid))
+        self.addCleanup(cleanup)
+        class Paragraph(HTMLParser):
+            def __init__(self,body):
+                super().__init__();self.active=False;self.values=[];self.feed(body)
+            def handle_starttag(self,tag,attrs):
+                if tag=='p' and 'category-description' in dict(attrs).get('class','').split():
+                    self.active=True;self.values.append('')
+            def handle_endtag(self,tag):
+                if tag=='p':self.active=False
+            def handle_data(self,value):
+                if self.active:self.values[-1]+=value
+        def call(path):
+            with opener.open(Request(_ORIGIN+path),timeout=7) as res:
+                self.assertEqual(res.status,200);return res.read().decode(),res.headers
+        path='/catalog/'+slug
+        def assert_page(path,expected_meta,noindex=False):
+            body,h=call(path)
+            with self.subTest(path=path,seo=expected_meta==seo):
+                self.assertIn('Третий абзац. Последнее слово.',body)
+                self.assertEqual(Paragraph(body).values,[text_value])
+                self.assertNotIn('<script>NO_EXECUTE</script>',body)
+                head=HeadData(body)
+                self.assertEqual(head.canonical,[_ORIGIN+'/catalog/'+slug])
+                self.assertEqual(head.meta['description'],expected_meta)
+                self.assertEqual(head.meta['og:description'],expected_meta)
+                self.assertEqual(json.loads(''.join(head.data))['description'],expected_meta)
+                self.assertEqual(h.get('X-Robots-Tag'),'noindex, nofollow' if noindex else None)
+        assert_page(path,seo)
+        assert_page(path+'?q=fixture',seo,True)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE categories SET seo_description='' WHERE id=:id"),dict(id=uid))
+        assert_page(path,text_value[:500])
+
     def test_real_canonical_statuses_prerender_and_index(self):
         target=make_url(_DSN)
         self.assertEqual(target.host,'127.0.0.1')

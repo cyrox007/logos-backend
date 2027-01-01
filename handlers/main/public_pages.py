@@ -392,7 +392,12 @@ class PublicPageHost:
         title=(item or {}).get('seo_title') or heading+' | Logos'
         noindex=bool(query or start or end or origin)
         canonical=root+('?' + urlencode({'page':page}) if page>1 and not noindex else '')
-        body='<h1>'+escape(heading)+'</h1><p>'+escape(description)+'</p>'+_cards(payload['items'])
+        # Visible editorial category text is not the bounded SEO summary.
+        # Preserve its complete escaped paragraphs, including line breaks.
+        visible_description=(item or {}).get('description')
+        paragraph=('<p class="category-description">'+escape(visible_description)+'</p>'
+                   if visible_description else '<p>'+escape(description)+'</p>')
+        body='<h1>'+escape(heading)+'</h1>'+paragraph+_cards(payload['items'])
         pages=[]
         def page_path(number):
             fields={key:value for key,value in {'q':query,'from':start,'to':end,'origin':origin,'page':number if number>1 else ''}.items() if value}
@@ -517,7 +522,23 @@ class PublicPageHost:
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
     def robots(self,request):
-        response=Response('User-agent: *\nDisallow: /editor\nDisallow: /api/\nSitemap: '+self.origin+'/sitemap.xml\n',media_type='text/plain',headers={'Cache-Control':'no-cache'})
+        # Robots guidance, not access control. Only the existing public
+        # image snapshots are discoverable; their UUID/visibility gates stay
+        # in the media handlers. Google/Yandex support '*' and '$', not UUID
+        # regexes, so use a UUID-like shape. Wildcards may match suffixes;
+        # the actual router and media handler remain authoritative.
+        uid = '*-*-*-*-*'
+        public = '/api/public/v1/sites/logos'
+        rules = (
+            'User-agent: *',
+            'Disallow: /editor',
+            'Disallow: /api/',
+            f'Allow: {public}/publications/{uid}/images/{uid}$',
+            f'Allow: {public}/categories/{uid}/cover/{uid}$',
+            f'Allow: {public}/logo/{uid}$',
+            'Sitemap: '+self.origin+'/sitemap.xml',
+        )
+        response=Response('\n'.join(rules)+'\n',media_type='text/plain',headers={'Cache-Control':'no-cache'})
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
 

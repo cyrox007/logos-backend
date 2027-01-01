@@ -214,6 +214,60 @@ class PublicPagesHTTPContract(TestCase):
         missing,headers=read('/nonexistent-public-fixture',404)
         self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow');self.assertNotIn('public-prerender',missing)
 
+    def test_visible_category_description_is_complete_and_separate_from_seo(self):
+        target=make_url(_DSN)
+        self.assertEqual(target.host,'127.0.0.1')
+        self.assertTrue(target.database.endswith('_test'))
+        self.assertEqual(urlsplit(_ORIGIN).hostname,target.host)
+        self.assertEqual(urlsplit(_ORIGIN).scheme,'https')
+        engine=create_engine(target)
+        self.addCleanup(engine.dispose)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        uid=uuid4(); slug='paragraphs-'+uid.hex
+        # Plain editorial text, not markup: three paragraphs and a suffix
+        # beyond the metadata limit; never copy real authored material.
+        text_value='Первый абзац. '+('Синтетическое предложение. '*24)+'\n\nВторой абзац <script>NO_EXECUTE</script>.\n\nТретий абзац. Последнее слово.'
+        self.assertGreater(len(text_value),500)
+        seo='Отдельное краткое поисковое описание'
+        with engine.begin() as conn:
+            conn.execute(text('INSERT INTO categories(id,slug,title,description,seo_description,is_visible) VALUES(:id,:slug,:title,:body,:seo,true)'),
+                         dict(id=uid,slug=slug,title='Рубрика стенда',body=text_value,seo=seo))
+        def cleanup():
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM categories WHERE id=:id'),dict(id=uid))
+        self.addCleanup(cleanup)
+        class Paragraph(HTMLParser):
+            def __init__(self,body):
+                super().__init__();self.active=False;self.values=[];self.feed(body)
+            def handle_starttag(self,tag,attrs):
+                if tag=='p' and 'category-description' in dict(attrs).get('class','').split():
+                    self.active=True;self.values.append('')
+            def handle_endtag(self,tag):
+                if tag=='p':self.active=False
+            def handle_data(self,value):
+                if self.active:self.values[-1]+=value
+        def call(path):
+            with opener.open(Request(_ORIGIN+path),timeout=7) as res:
+                self.assertEqual(res.status,200);return res.read().decode(),res.headers
+        path='/catalog/'+slug
+        def assert_page(path,expected_meta,noindex=False):
+            body,h=call(path)
+            with self.subTest(path=path,seo=expected_meta==seo):
+                self.assertIn('Третий абзац. Последнее слово.',body)
+                self.assertEqual(Paragraph(body).values,[text_value])
+                self.assertNotIn('<script>NO_EXECUTE</script>',body)
+                head=HeadData(body)
+                self.assertEqual(head.canonical,[_ORIGIN+'/catalog/'+slug])
+                self.assertEqual(head.meta['description'],expected_meta)
+                self.assertEqual(head.meta['og:description'],expected_meta)
+                self.assertEqual(json.loads(''.join(head.data))['description'],expected_meta)
+                self.assertEqual(h.get('X-Robots-Tag'),'noindex, nofollow' if noindex else None)
+        assert_page(path,seo)
+        assert_page(path+'?q=fixture',seo,True)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE categories SET seo_description='' WHERE id=:id"),dict(id=uid))
+        assert_page(path,text_value[:500])
+
     def test_real_canonical_statuses_prerender_and_index(self):
         target=make_url(_DSN)
         self.assertEqual(target.host,'127.0.0.1')

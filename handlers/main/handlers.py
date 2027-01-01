@@ -393,8 +393,7 @@ def get_public_publication_image(request: Request, publication_id: UUID, image_i
                     media_type=row.mime_type,
                     headers={"Cache-Control": "no-store", "Content-Length": str(row.size_bytes),
                              "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
-                             "Cross-Origin-Resource-Policy": "same-origin",
-                             "X-Robots-Tag": "noindex, nofollow"})
+                             "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 def _category_covers(db, ids):
@@ -431,8 +430,7 @@ def get_public_category_cover(request: Request, category_id: UUID, image_id: UUI
         return _public_json(request, {"detail":"Image not found"},404)
     return Response(bytes(row.image_bytes) if request.method=="GET" else b"",media_type=row.mime_type,
         headers={"Cache-Control":"no-store","Content-Length":str(row.size_bytes),"Content-Disposition":"inline",
-                 "X-Content-Type-Options":"nosniff","Cross-Origin-Resource-Policy":"same-origin",
-                 "X-Robots-Tag":"noindex, nofollow"})
+                 "X-Content-Type-Options":"nosniff","Cross-Origin-Resource-Policy":"same-origin"})
 
 
 def get_public_collections(request: Request) -> Response:

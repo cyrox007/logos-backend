@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import re
+import json
+from hashlib import sha256
 from dataclasses import dataclass
 from html import escape
 from html.parser import HTMLParser
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Integer, Uuid, and_, case, column, func, insert, or_, select, table, tuple_, update
+from sqlalchemy import DateTime, Integer, String, Uuid, and_, case, column, func, insert, or_, select, table, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from components.editorial_metadata import snapshot_metadata
 from sqlalchemy.orm import Session
@@ -38,6 +40,7 @@ _PUBLICATIONS = table(
     column("published_version", Integer), column("publication_state_version", Integer),
     column("archived_at", DateTime(timezone=True)), column("draft_category_id", Uuid), column("owner_uid", Uuid), column("draft_cover_asset_id", Uuid), column("published_cover_asset_id", Uuid),
     column("editorial_metadata", JSONB(none_as_null=True)), column("edition_published_at", DateTime(timezone=True)),
+    column("creation_request_hash", String(64)),
 )
 _REVISIONS = table(
     "publication_draft_revisions", column("publication_id", Uuid), column("version", Integer),
@@ -76,6 +79,10 @@ class PrivateDraftImages(ValueError):
 
 class DraftImageInvalid(ValueError):
     """Изображение не прошло проверку редакционного каталога."""
+
+
+class DraftCreationConflict(Exception):
+    """The supplied creation identity or request cannot be confirmed."""
 
 
 class DraftConflict(Exception):
@@ -309,11 +316,35 @@ def create_editor_category(session: Session, *, slug: str, title: str, parent_id
     return {"id": str(uid), "slug": slug, "title": title, "parent_id": str(parent) if parent else None}
 
 
+def _publication_slug(slug):
+    if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
+        raise ValueError("Некорректный адрес материала")
+    return slug
+
+
+def _draft_content(content):
+    if not isinstance(content, str):
+        raise ValueError("Текст должен быть строкой")
+    if "\0" in content or len(content.encode("utf-8")) > _MAX_CONTENT_BYTES:
+        raise ValueError("Текст превышает допустимый размер или содержит недопустимый символ")
+    return content
+
+
+def _validate_draft_images(session, content, cover_asset_id=None):
+    image_ids = _draft_image_ids(content)
+    if cover_asset_id is not None:
+        image_ids.add(cover_asset_id)
+    if image_ids:
+        # Медиатека использует этот модуль для редакционного курсора.
+        from components.editorial_media import available_editor_images
+        if available_editor_images(session, image_ids) != image_ids:
+            raise DraftImageInvalid("Доступно только загруженное закрытое изображение PNG, JPEG или WebP")
+
+
 def create_draft(session: Session, *, slug: str, title: str, category_id: str | None = None, owner_uid: UUID | None = None) -> Draft:
     """Создать пустой материал; допуск и транзакция принадлежат вызывающему коду."""
     title = _draft_title(title)
-    if not isinstance(slug, str) or len(slug) > 255 or not _PUBLICATION_SLUG.fullmatch(slug):
-        raise ValueError("Некорректный адрес материала")
+    slug = _publication_slug(slug)
 
     category = _required_category(session, category_id) if category_id is not None else None
 
@@ -331,10 +362,86 @@ _KEEP_CATEGORY = object()
 _KEEP_METADATA = object()
 _KEEP_COVER = object()
 
+
+def _creation_uid(value):
+    if not isinstance(value, str) or len(value) != 36:
+        raise ValueError("Некорректный идентификатор создания")
+    uid = UUID(value)
+    if str(uid) != value or uid.version != 4:
+        raise ValueError("Некорректный идентификатор создания")
+    return uid
+
+
+def _initial_replay(session, uid, owner_uid, digest, slug, category_id):
+    pub = _PUBLICATIONS.c
+    row = session.execute(select(pub.owner_uid, pub.creation_request_hash, pub.slug,
+                                 pub.draft_category_id, pub.draft_version, pub.publication_state_version,
+                                 pub.is_published, pub.published_version, pub.archived_at)
+                          .where(pub.id == uid).with_for_update()).one_or_none()
+    if row is None:
+        return None
+    if (row.owner_uid != owner_uid or row.creation_request_hash != digest or row.slug != slug
+            or str(row.draft_category_id) != str(category_id) or row.draft_version != 1
+            or row.publication_state_version != 0 or row.is_published
+            or row.published_version is not None or row.archived_at is not None):
+        raise DraftCreationConflict
+    return read_draft(session, uid)
+
+
+def create_initial_draft(session: Session, *, uid: str, slug: str, title: str, content: str,
+                         owner_uid: UUID, category_id: str | None = None, metadata=_KEEP_METADATA):
+    """Save the first explicit draft revision and its request identity in one transaction.
+
+    The caller checks create/write/media permissions. The UUID is the existing
+    publication primary key, not another public or authorization identifier.
+    Only the same owner and the exact original payload may replay unchanged v1.
+    """
+    identity = _creation_uid(uid)
+    if not isinstance(owner_uid, UUID):
+        raise ValueError("Не задан идентификатор редактора")
+    slug = _publication_slug(slug)
+    normalized_title = _draft_title(title)
+    content = _draft_content(content)
+    # The digest identifies the request, not the normalized registry snapshot.
+    # A registry may have changed between the lost response and its retry.
+    request = {"uid": uid, "slug": slug, "title": title, "content": content, "category_id": category_id}
+    if metadata is not _KEEP_METADATA:
+        if not isinstance(metadata, dict):
+            raise ValueError("Некорректные метаданные")
+        request["metadata"] = metadata
+    digest = sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    replay = _initial_replay(session, identity, owner_uid, digest, slug, category_id)
+    if replay is not None:
+        return replay, False
+    # Validate all mutable references before the first insert. Any later failure
+    # is also rolled back with the caller's transaction.
+    category = _required_category(session, category_id) if category_id is not None else None
+    snapshot = None if metadata is _KEEP_METADATA else snapshot_metadata(session, metadata, None, identity)
+    _validate_draft_images(session, content)
+    pub = _PUBLICATIONS.c
+    created = session.execute(pg_insert(_PUBLICATIONS).values(
+        id=identity, slug=slug, title=normalized_title, content="", source_type="article",
+        is_published=False, published_at=None, draft_version=0, category_id=category,
+        draft_category_id=category, owner_uid=owner_uid, creation_request_hash=digest,
+    ).on_conflict_do_nothing().returning(pub.id)).scalar_one_or_none()
+    if created is None:
+        # A concurrent committed insert may have claimed this UUID or slug.
+        replay = _initial_replay(session, identity, owner_uid, digest, slug, category_id)
+        if replay is None:
+            raise DraftCreationConflict
+        return replay, False
+    result = save_draft(session, identity, expected_version=0, editor_uid=owner_uid,
+                        title=normalized_title, content=content, metadata=snapshot,
+                        _force_initial_version=True)
+    return result, True
+
+
 def save_draft(
     session: Session, publication_id: UUID, *, expected_version: int,
     editor_uid: UUID, title: str, content: str, category_id=_KEEP_CATEGORY,
     metadata=_KEEP_METADATA, restore_metadata_version=None, cover_asset_id=_KEEP_COVER,
+    _force_initial_version=False,
 ) -> Draft:
     """Сохранить версию атомарно в транзакции вызывающего кода, не публикуя."""
     if type(expected_version) is not int or not 0 <= expected_version <= _MAX_VERSION:
@@ -342,10 +449,9 @@ def save_draft(
     if not isinstance(editor_uid, UUID):
         raise ValueError("Не задан идентификатор редактора")
     title = _draft_title(title)
-    if not isinstance(content, str):
-        raise ValueError("Текст должен быть строкой")
-    if "\0" in content or len(content.encode("utf-8")) > _MAX_CONTENT_BYTES:
-        raise ValueError("Текст превышает допустимый размер или содержит недопустимый символ")
+    content = _draft_content(content)
+    if _force_initial_version and expected_version != 0:
+        raise ValueError("Первое сохранение требует нулевой версии")
 
     current = _read(session, publication_id, lock=True)
     if current.status == "archived":
@@ -362,15 +468,8 @@ def save_draft(
             chosen_cover = UUID(chosen_cover)
         except (ValueError, TypeError, AttributeError) as exc:
             raise DraftImageInvalid("Некорректная обложка") from exc
-    image_ids = _draft_image_ids(content)
-    if chosen_cover is not None:
-        image_ids.add(chosen_cover)
-    if image_ids:
-        # Медиатека использует этот модуль для редакционного курсора.
-        from components.editorial_media import available_editor_images
-        if available_editor_images(session, image_ids) != image_ids:
-            raise DraftImageInvalid("Доступно только загруженное закрытое изображение PNG, JPEG или WebP")
-    if (current.title, current.content, current.category_id, current.metadata, current.cover_asset_id) == (title, content, chosen_category, chosen_metadata, chosen_cover):
+    _validate_draft_images(session, content, chosen_cover)
+    if not _force_initial_version and (current.title, current.content, current.category_id, current.metadata, current.cover_asset_id) == (title, content, chosen_category, chosen_metadata, chosen_cover):
         return current
     if current.version == _MAX_VERSION:
         raise ValueError("Достигнут предел версий черновика")

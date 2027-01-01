@@ -922,11 +922,16 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(503, "Не удалось создать рубрику")
         return JSONResponse(result, status_code=201, headers=_PRIVATE_HEADERS)
 
-    def _import_operation(token, operation, *args):
+    def _import_operation(token, expected_actor, operation, *args):
         with Database.connect_database(editor=True) as db, db.begin():
             context = require_editor_permission(db, token, "users")
             if context.role != "admin" or not {"read", "create", "write", "media_write"} <= set(context.permissions):
                 raise EditorPermissionDenied
+            # Actor is frozen by the initiating editor. A neighboring tab can
+            # replace the browser cookie; never bind an old form to the new
+            # authenticated administrator, even on a replay/cancel/no-op.
+            if context.uid != expected_actor:
+                raise article_import.ImportError("import_actor_mismatch")
             result = operation(db, context.uid, *args)
             if resolve_editor(db, token) != context.uid:
                 raise EditorAccessDenied("Нет действующей редакционной сессии")
@@ -936,6 +941,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         messages = {"import_invalid": "Проверьте HTML, изображения и контрольные суммы",
                     "import_conflict": "Импорт уже завершён, занят или параметры изменились",
                     "import_cancelled": "Этот импорт явно отменён; повторное создание запрещено",
+                    "import_actor_required": "Укажите исходного редактора импорта",
+                    "import_actor_mismatch": "Редакторская сессия изменилась; импорт не выполнен",
                     "import_incomplete": "Загрузите все изображения перед сохранением черновика",
                     "import_quota": "Закрытая медиатека заполнена",
                     "import_not_found": "Импорт не найден или срок хранения истёк"}
@@ -949,10 +956,19 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(401, "Сессия редактора недействительна")
         if request.query_params or request.headers.get("content-encoding"):
             return _import_error("import_invalid")
+        actors = request.headers.getlist("x-logos-import-actor")
+        try:
+            if len(actors) != 1 or len(actors[0]) != 36:
+                raise ValueError
+            expected_actor = UUID(actors[0])
+            if str(expected_actor) != actors[0]:
+                raise ValueError
+        except ValueError:
+            return _import_error("import_actor_required")
         try:
             if body == "json":
                 # Reject unauthorized clients before reading a large body.
-                await run_in_threadpool(_import_operation, token, lambda db, owner: None)
+                await run_in_threadpool(_import_operation, token, expected_actor, lambda db, owner: None)
                 payload, error = await _read_json(request, _MAX_INITIAL_DRAFT_BODY)
                 if error is not None:
                     return error
@@ -961,7 +977,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 mime = request.headers.get("content-type", "").strip().lower()
                 if mime not in {"image/png", "image/jpeg", "image/webp"}:
                     return _error(415, "Допустимы PNG, JPEG и WebP")
-                await run_in_threadpool(_import_operation, token, lambda db, owner: None)
+                await run_in_threadpool(_import_operation, token, expected_actor, lambda db, owner: None)
                 try:
                     upload_slots.acquire_nowait()
                 except WouldBlock:
@@ -970,11 +986,11 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                     raw, error = await _read_body(request, MAX_IMAGE_BYTES, timeout=15)
                     if error is not None:
                         return error
-                    result = await run_in_threadpool(_import_operation, token, operation, *args, raw, mime)
+                    result = await run_in_threadpool(_import_operation, token, expected_actor, operation, *args, raw, mime)
                 finally:
                     upload_slots.release()
                 return JSONResponse(result, headers=_PRIVATE_HEADERS)
-            result = await run_in_threadpool(_import_operation, token, operation, *args)
+            result = await run_in_threadpool(_import_operation, token, expected_actor, operation, *args)
         except EditorPermissionDenied:
             return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:

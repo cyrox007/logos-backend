@@ -19,7 +19,7 @@ from PIL import Image
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
-from components.auth.editor_sessions import issue_after_verified_login
+from components.auth.editor_sessions import issue_after_verified_login, revoke_editor_session
 from components.editorial_media import prepare_editor_image
 
 
@@ -55,9 +55,14 @@ class ArticleImport(TestCase):
                 conn.execute(text('DELETE FROM users WHERE uid=ANY(:ids)'),{'ids':users})
         self.addCleanup(cleanup)
         opener = build_opener(ProxyHandler({}),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
-        def call(method,path,expected,body=None,token=tokens[0],raw=None,mime=None,request_origin=origin):
+        auto_actor=object()
+        def call(method,path,expected,body=None,token=tokens[0],raw=None,mime=None,request_origin=origin,expected_actor=auto_actor):
             headers={'Origin':request_origin}
             if token: headers['Cookie']='__Secure-logos-editor='+token
+            if path.startswith('/api/editor/article-imports'):
+                actor = str(users[tokens.index(token)]) if expected_actor is auto_actor and token in tokens else expected_actor
+                if actor is not auto_actor and actor is not None:
+                    headers['X-Logos-Import-Actor']=actor
             if body is not None: raw=json.dumps(body).encode();mime='application/json'
             if mime: headers['Content-Type']=mime
             try:
@@ -84,6 +89,96 @@ class ArticleImport(TestCase):
         def count_media():
             with engine.connect() as conn:
                 return conn.scalar(text('SELECT count(*) FROM media_assets WHERE original_name LIKE :p'),{'p':prefix+'-%'})
+        def snapshot():
+            # Exact owner-scoped database state, including staging bytes and
+            # cancellation markers; synthetic fixtures only.
+            with engine.connect() as conn:
+                args={'owners':users,'prefix':prefix+'-%'}
+                queries=(
+                    'SELECT to_jsonb(t)::text FROM editor_article_imports t WHERE owner_uid=ANY(:owners) ORDER BY id',
+                    'SELECT to_jsonb(t)::text FROM editor_article_import_images t WHERE import_id IN (SELECT id FROM editor_article_imports WHERE owner_uid=ANY(:owners)) ORDER BY import_id,key',
+                    'SELECT to_jsonb(t)::text FROM editor_article_import_cancellations t WHERE owner_uid=ANY(:owners) ORDER BY owner_uid,import_id',
+                    'SELECT to_jsonb(t)::text FROM publications t WHERE owner_uid=ANY(:owners) ORDER BY id',
+                    'SELECT to_jsonb(t)::text FROM publication_draft_revisions t WHERE publication_id IN (SELECT id FROM publications WHERE owner_uid=ANY(:owners)) ORDER BY publication_id,version',
+                    'SELECT to_jsonb(t)::text FROM media_assets t WHERE original_name LIKE :prefix ORDER BY id')
+                return [conn.execute(text(q),args).scalars().all() for q in queries]
+        # The old form froze A from /me, then a neighboring tab replaced the
+        # shared browser cookie with administrator B. B owns legitimate staging
+        # too: stale A calls must not execute even when B would have permission.
+        frozen=call('GET',base+'/me',200)['uid'];self.assertEqual(frozen,str(users[0]))
+        self.assertEqual(call('GET',base+'/me',200,token=tokens[1])['uid'],str(users[1]))
+        stale,stale_files=packet(1,'stale-actor');stale_entry=route+'/'+stale['uid']
+        b_packet,b_files=packet(1,'actor-b');b_entry=route+'/'+b_packet['uid']
+        call('POST',route,201,b_packet,token=tokens[1])
+        call('PUT',b_entry+'/images/i1',200,raw=b_files['i1'],mime='image/png',token=tokens[1])
+        baseline=snapshot()
+        for packet_value,entry_value,files_value in [(stale,stale_entry,stale_files),(b_packet,b_entry,b_files)]:
+            operations=[('GET',route+'/current',{}),('GET',entry_value,{}),('POST',route,{'body':packet_value}),
+                        ('PUT',entry_value+'/images/i1',{'raw':files_value['i1'],'mime':'image/png'}),
+                        ('POST',entry_value+'/complete',{}),('POST',entry_value+'/cancel',{}),('DELETE',entry_value,{})]
+            for method,path,kwargs in operations:
+                answer=call(method,path,409,token=tokens[1],expected_actor=frozen,**kwargs)
+                self.assertEqual(answer['code'],'import_actor_mismatch')
+                self.assertNotIn(str(users[1]),json.dumps(answer))
+                answer=call(method,path,422,token=tokens[1],expected_actor=None,**kwargs)
+                self.assertEqual(answer['code'],'import_actor_required')
+        self.assertEqual(snapshot(),baseline)
+        self.assertEqual(call('POST',route,422,stale,expected_actor='not-a-uuid')['code'],'import_actor_required')
+        # Duplicate headers are ambiguous even when both contain the true UID.
+        endpoint=urlsplit(origin)
+        duplicate=http.client.HTTPSConnection(endpoint.hostname,endpoint.port,timeout=10,
+                    context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT']))
+        try:
+            duplicate.putrequest('POST',stale_entry+'/cancel')
+            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+tokens[1],'Content-Length':'0'}.items():duplicate.putheader(k,v)
+            duplicate.putheader('X-Logos-Import-Actor',str(users[1]));duplicate.putheader('X-Logos-Import-Actor',str(users[1]));duplicate.endheaders()
+            with duplicate.getresponse() as resp:
+                self.assertEqual(resp.status,422);self.assertEqual(json.loads(resp.read())['code'],'import_actor_required')
+        finally:duplicate.close()
+        # Actor mismatch is rejected before the large body is read, not merely
+        # after a write: send headers but intentionally withhold the body.
+        blocked=http.client.HTTPSConnection(endpoint.hostname,endpoint.port,timeout=5,
+                    context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT']))
+        try:
+            blocked.putrequest('POST',route)
+            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+tokens[1],
+                        'X-Logos-Import-Actor':frozen,'Content-Type':'application/json','Content-Length':'1024'}.items():blocked.putheader(k,v)
+            blocked.endheaders()
+            with blocked.getresponse() as resp:
+                self.assertEqual(resp.status,409);self.assertEqual(json.loads(resp.read())['code'],'import_actor_mismatch')
+        finally:blocked.close()
+        self.assertEqual(snapshot(),baseline)
+        self.assertEqual(call('GET',b_entry,200,token=tokens[1])['images'][0]['status'],'uploaded')
+        self.assertEqual(call('POST',b_entry+'/cancel',200,token=tokens[1])['status'],'cancelled')
+        self.assertIsNone(call('GET',route+'/current',200,token=tokens[1]))
+        self.assertEqual(count_media(),0)
+        # Expired B staging must not even be cleaned by an old actor-A GET.
+        expired,expired_files=packet(1,'expired-b');expired_entry=route+'/'+expired['uid']
+        call('POST',route,201,expired,token=tokens[1])
+        call('PUT',expired_entry+'/images/i1',200,raw=expired_files['i1'],mime='image/png',token=tokens[1])
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE editor_article_imports SET expires_at=now()-interval '1 second' WHERE id=:id"),{'id':UUID(expired['uid'])})
+        baseline=snapshot()
+        self.assertEqual(call('GET',route+'/current',409,token=tokens[1],expected_actor=frozen)['code'],'import_actor_mismatch')
+        self.assertEqual(snapshot(),baseline)
+        self.assertIsNone(call('GET',route+'/current',200,token=tokens[1]))
+        # Even with a correct frozen header, revoke the specific session after
+        # request authentication and before the rest of the body is sent.
+        revoked,revoked_files=packet(1,'revoked-body');revoked_body=json.dumps(revoked).encode()
+        with Session(engine) as db,db.begin(): extra=issue_after_verified_login(db,users[0])
+        pending=http.client.HTTPSConnection(endpoint.hostname,endpoint.port,timeout=10,
+                    context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT']))
+        baseline=snapshot()
+        try:
+            pending.putrequest('POST',route)
+            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+extra,'X-Logos-Import-Actor':frozen,
+                        'Content-Type':'application/json','Content-Length':str(len(revoked_body))}.items():pending.putheader(k,v)
+            pending.endheaders();pending.send(revoked_body[:len(revoked_body)//2])
+            with Session(engine) as db,db.begin():self.assertTrue(revoke_editor_session(db,extra))
+            pending.send(revoked_body[len(revoked_body)//2:])
+            with pending.getresponse() as resp:self.assertEqual(resp.status,401)
+        finally:pending.close()
+        self.assertEqual(snapshot(),baseline)
         p,files=packet(13,'one');uid=p['uid'];entry=route+'/'+uid
         call('POST',route,401,p,token=None)
         call('POST',route,403,p,token=tokens[2])
@@ -152,6 +247,13 @@ class ArticleImport(TestCase):
             self.assertEqual(draft['content'],want)
             self.assertEqual(call('POST',route,200,p),completed)
         finish(p,files)
+        # All completed/no-op paths are still guarded before status lookups.
+        baseline=snapshot()
+        for method,path,kwargs in [('POST',route,{'body':p}),('POST',entry+'/complete',{}),
+                                   ('POST',entry+'/cancel',{}),('DELETE',entry,{}),('GET',entry,{})]:
+            self.assertEqual(call(method,path,409,token=tokens[0],expected_actor=str(users[1]),**kwargs)['code'],'import_actor_mismatch')
+            self.assertEqual(call(method,path,409,token=tokens[1],expected_actor=str(users[0]),**kwargs)['code'],'import_actor_mismatch')
+        self.assertEqual(snapshot(),baseline)
         self.assertEqual(call('POST',entry+'/cancel',200),{'uid':uid,'status':'draft_exists','publication_id':uid})
         with engine.begin() as conn:conn.execute(text("UPDATE editor_article_imports SET expires_at=now()-interval '1 second' WHERE id=:id"),{'id':UUID(uid)})
         call('GET',entry,404)
@@ -193,7 +295,7 @@ class ArticleImport(TestCase):
                     context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT']))
         try:
             partial.putrequest('POST',route)
-            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+tokens[0],
+            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+tokens[0],'X-Logos-Import-Actor':str(users[0]),
                         'Content-Type':'application/json','Content-Length':str(len(body))}.items():partial.putheader(k,v)
             partial.endheaders();partial.send(body[:len(body)//2])
             self.assertEqual(call('POST',entry+'/cancel',200),{'uid':p['uid'],'status':'cancelled'})

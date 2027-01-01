@@ -19,6 +19,13 @@ def _uid(value):
 def _payload(row):
     return {**dict(row), 'id': str(row['id']), 'parent_id': str(row['parent_id']) if row['parent_id'] else None}
 
+def public_category_rows(db):
+    """The catalog and derived navigation share visibility, ordering and size bounds."""
+    rows = db.execute(select(CATEGORY).where(CATEGORY.c.is_visible.is_(True))
+                      .order_by(CATEGORY.c.sort_order, CATEGORY.c.slug)
+                      .limit(CATEGORY_LIMIT+1)).mappings().all()
+    return rows if len(rows) <= CATEGORY_LIMIT else None
+
 def list_categories(db):
     rows = db.execute(select(CATEGORY).order_by(CATEGORY.c.sort_order, CATEGORY.c.slug).limit(CATEGORY_LIMIT+1)).mappings().all()
     if len(rows) > CATEGORY_LIMIT:

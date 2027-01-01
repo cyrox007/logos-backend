@@ -92,6 +92,8 @@ class BackupRestore(TestCase):
                            title="Редакция 2", content="<p>Вторая версия</p>" + marker)
             token = issue_after_verified_login(db, user)
             publish_draft(db, public.publication_id, expected_version=2, editor_token=token, include_images=True)
+            from components.editor_entry_settings import initialize_entry
+            initialize_entry(db,'/backup-editor-fixture',static_url='/static')
             from components.editorial_metadata import write_registry
             write_registry(db,'publication-types',{'name':'Стендовый тип','review_date_applicable':True})
             write_registry(db,'works',{'title':'Синтетическое произведение','kind':'other','year':None,'genre':'','creators':'','characters':'','questions':''})
@@ -101,7 +103,7 @@ class BackupRestore(TestCase):
             tables = ("alembic_version", "publications", "publication_draft_revisions",
                       "publication_published_revisions", "media_assets", "publication_image_snapshots", "users", "editor_grants",
                       "categories", "category_slug_aliases", "editorial_authors", "editorial_sources", "site_settings", "site_logo_snapshot", "pages", "page_blocks",
-                      "publication_editorial_workflow", "publication_editorial_workflow_events", "editorial_publication_types", "editorial_collections", "editorial_works")
+                      "publication_editorial_workflow", "publication_editorial_workflow_events", "editorial_publication_types", "editorial_collections", "editorial_works", "editor_entry_settings")
             with eng.connect() as conn:
                 return {table: conn.execute(text(
                     f"SELECT to_jsonb(t)::text FROM {table} AS t ORDER BY to_jsonb(t)::text"

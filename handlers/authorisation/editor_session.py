@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from components.auth.editor_permissions import require_editor_permission, EditorPermissionDenied
 from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
+from components.editor_entry_settings import current_entry, read_entry, write_entry, EntryUnavailable, EntryConflict
 from components.auth import editor_admin
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
@@ -36,8 +37,8 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
-    PublicationSlugTaken, create_draft, create_editor_category, list_draft_revisions,
+    CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftCreationConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
+    PublicationSlugTaken, create_draft, create_initial_draft, create_editor_category, list_draft_revisions,
     list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
     publication_lifecycle, list_published_revisions,
 )
@@ -56,6 +57,7 @@ _QR_COOKIE = "__Secure-logos-qr"
 _MAX_BODY = 256
 _MAX_DRAFT_BODY = 1600 * 1024
 _MAX_CREATE_DRAFT_BODY = 4096
+_MAX_INITIAL_DRAFT_BODY = _MAX_DRAFT_BODY + MAX_METADATA_BYTES + _MAX_CREATE_DRAFT_BODY
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -111,8 +113,10 @@ def _qr_operation(func, *args):
         return func(db, *args)
 
 
-def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY):
+def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY, dynamic_entry=False, static_url=None):
     with Database.connect_database(editor=True) as db, db.begin():
+        if dynamic_entry:
+            editor_path = current_entry(db, static_url=static_url)['path']
         request_id, secret = start_qr_login(db, old_browser)
     # Фрагмент не попадает в HTTP-запросы. Секрет браузера в QR не передаётся.
     url = f"{origin}{editor_path}#qr={request_id}"
@@ -148,16 +152,21 @@ async def _read_body(request, limit, *, timeout=3):
         return None, _error(400, "Не удалось прочитать запрос")
 
 
-async def _read_json(request, limit):
+async def _read_json(request, limit, *, legacy_limit=None):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         return None, _error(415, "Ожидается JSON")
     body, error = await _read_body(request, limit)
     if error is not None:
         return None, error
     try:
-        return json.loads(body), None
+        payload = json.loads(body)
     except (ValueError, RecursionError):
+        if legacy_limit is not None and len(body) > legacy_limit:
+            return None, _error(413, "Слишком большой запрос")
         return None, _error(400, "Не удалось прочитать запрос")
+    if legacy_limit is not None and len(body) > legacy_limit and (not isinstance(payload, dict) or "uid" not in payload):
+        return None, _error(413, "Слишком большой запрос")
+    return payload, None
 
 
 def _publication_id(value):
@@ -230,9 +239,22 @@ def _published_history(token, publication_id, before):
 def _create_draft(token, payload):
     with Database.connect_database(editor=True) as db, db.begin():
         context = require_editor_permission(db, token, "create")
-        result = create_draft(db, owner_uid=context.uid, **payload)
+        if "uid" not in payload:
+            result = create_draft(db, owner_uid=context.uid, **payload)
+            resolve_editor(db, token)
+            return result, True
+        require_editor_permission(db, token, "write")
+        content = payload["content"]
+        if context.own_only and isinstance(content, str) and _draft_image_ids(content):
+            raise EditorPermissionDenied("Добавление закрытых изображений недоступно автору")
+        metadata = payload.get("metadata")
+        incoming = metadata.get("reading_context") if isinstance(metadata, dict) else None
+        if isinstance(incoming, dict) and isinstance(incoming.get("attachments"), list):
+            if any(isinstance(row, dict) and isinstance(row.get("asset_id"), str) for row in incoming["attachments"]):
+                require_editor_permission(db, token, "media_write")
+        result, created = create_initial_draft(db, owner_uid=context.uid, **payload)
         resolve_editor(db, token)
-        return result
+        return result, created
 
 
 def _create_category(token, payload):
@@ -317,7 +339,7 @@ def _history(token, publication_id, *, before=None, version=None):
         return result
 
 
-def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
+def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None):
     editor_path = validate_editor_entry(editor_path)
     parts = _origin_parts(origin)
     if parts is None:
@@ -379,8 +401,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
         if delay is not None:
             return _error(429, "Слишком много запросов", **{"Retry-After": str(delay)})
         try:
-            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE), editor_path)
-        except SQLAlchemyError:
+            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE), editor_path, dynamic_entry, static_url)
+        except (SQLAlchemyError,EntryUnavailable):
             return _error(503, "Вход редактора временно недоступен")
         response = JSONResponse(payload, status_code=201, headers=_PRIVATE_HEADERS)
         response.set_cookie(_QR_COOKIE, secret, max_age=int(QR_LIFETIME.total_seconds()),
@@ -687,6 +709,41 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
     async def editor_settings(request: Request):
         return await site_configuration(request,"settings")
 
+    @router.get('/settings/entry')
+    @router.put('/settings/entry')
+    async def editor_entry_settings(request: Request):
+        read = request.method == 'GET'
+        if not allowed(request, same_origin_read=read):
+            return _error(403, 'Настройки доступны только на сайте Логоса')
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, 'Сессия редактора недействительна')
+        if request.query_params:
+            return _error(422, 'Некорректные параметры настройки')
+        payload = None
+        if not read:
+            payload,error=await _read_json(request,1024)
+            if error is not None:
+                return error
+        def perform():
+            with Database.connect_database(editor=True) as db, db.begin():
+                if read:
+                    return read_entry(db,token,dynamic=dynamic_entry,configured_path=editor_path,static_url=static_url)
+                return write_entry(db,token,payload,dynamic=dynamic_entry,static_url=static_url)
+        try:
+            result=await run_in_threadpool(perform)
+        except EditorPermissionDenied:
+            return _error(403,'Недостаточно редакционных полномочий')
+        except EditorAccessDenied:
+            return _error(401,'Сессия редактора недействительна')
+        except EntryConflict as error:
+            return _error(409,str(error))
+        except ValueError:
+            return _error(422,'Проверьте адрес и подтвердите изменение')
+        except (SQLAlchemyError,EntryUnavailable):
+            return _error(503,'Редакционный адрес временно недоступен')
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
     @router.put("/settings/logo")
     async def editor_logo(request: Request):
         return await site_configuration(request,"logo")
@@ -832,28 +889,45 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
         token = request.cookies.get(_COOKIE)
         if not token:
             return _error(401, "Сессия редактора недействительна")
-        payload, error = await _read_json(request, _MAX_CREATE_DRAFT_BODY)
+        payload, error = await _read_json(request, _MAX_INITIAL_DRAFT_BODY, legacy_limit=_MAX_CREATE_DRAFT_BODY)
         if error is not None:
             return error
-        required = {"slug", "title"}
-        if not isinstance(payload, dict) or not (required <= payload.keys() <= required | {"category_id"}):
+        if not isinstance(payload, dict):
+            return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
+        initial = "uid" in payload
+        required = {"slug", "title", "uid", "content"} if initial else {"slug", "title"}
+        allowed_fields = required | ({"category_id", "metadata"} if initial else {"category_id"})
+        if not required <= payload.keys() <= allowed_fields:
             return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
         try:
-            result = await run_in_threadpool(_create_draft, token, payload)
+            result, created = await run_in_threadpool(_create_draft, token, payload)
         except EditorPermissionDenied:
             return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
+        except DraftCreationConflict:
+            return JSONResponse({"detail": "Не удалось подтвердить создание черновика. Проверьте адрес и состояние сохранения.",
+                                 "code": "draft_creation_conflict"}, status_code=409, headers=_PRIVATE_HEADERS)
         except PublicationSlugTaken:
             return _error(409, "Этот адрес материала уже занят")
         except DraftCategoryInvalid:
             return _error(422, "Выберите существующую категорию")
-        except ValueError:
-            return _error(422, "Проверьте название и адрес черновика")
+        except DraftImageInvalid as exc:
+            return _error(422, str(exc))
+        except (ValueError, RecursionError):
+            return _error(422, "Проверьте название, адрес, текст и метаданные черновика" if initial
+                          else "Проверьте название и адрес черновика")
         except SQLAlchemyError:
             return _error(503, "Не удалось создать черновик")
-        return JSONResponse({"publication_id": str(result.publication_id), "version": result.version},
-                            status_code=201, headers=_PRIVATE_HEADERS)
+        if not initial:
+            return JSONResponse({"publication_id": str(result.publication_id), "version": result.version},
+                                status_code=201, headers=_PRIVATE_HEADERS)
+        return JSONResponse({"publication_id": str(result.publication_id), "version": result.version,
+                             "title": result.title, "content": result.content, "published_version": result.published_version,
+                             "state_version": result.state_version, "status": result.status,
+                             "category_id": str(result.category_id) if result.category_id else None,
+                             "metadata": result.metadata, "cover_asset_id": None},
+                            status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
 
     @router.get("/drafts/{publication_id}")
     async def get_draft(request: Request, publication_id: str):

@@ -294,7 +294,7 @@ class PublicPagesHTTPContract(TestCase):
             conn.execute(text("INSERT INTO categories(id,slug,title,is_visible) VALUES(:id,:slug,'Скрытая рубрика',false)"),{'id':hidden,'slug':hide})
             conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),{'slug':old,'id':cat})
             for i,slug,category_id,name,content,is_public,publish_expression,meta in [
-                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script>',True,'now()-interval \'1 day\'',metadata),
+                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script><p><a data-logos-citation="true" href="https://example.test/first?x=1&amp;y=2" onclick="BAD_EVENT">Один источник</a><a href="https://example.test/second" data-logos-citation="true">Другой источник</a><a href="https://example.test/unmarked">Неразмеченная ссылка</a><a data-logos-citation="true" href="javascript:BAD_JS">Ссылка без перехода</a></p>',True,'now()-interval \'1 day\'',metadata),
                 (1,pending,cat,'БУДУЩИЙ МАТЕРИАЛ','<p>FUTURE_SECRET</p>',True,'now()+interval \'1 day\'',hidden_meta),
                 (2,draft,cat,'ЗАКРЫТЫЙ МАТЕРИАЛ','<p>DRAFT_SECRET</p>',False,'null',hidden_meta),
                 (3,detached,hidden,'Материал скрытой рубрики','<p>Публичный текст</p>',True,'now()-interval \'1 day\'',None),
@@ -327,6 +327,15 @@ class PublicPagesHTTPContract(TestCase):
         self.assertNotIn('BODY_PRIVATE_SCRIPT',document)
         self.assertNotIn('DRAFT_SECRET',document)
         self.assertIn('Полный контрольный текст.',document)
+        self.assertIn('<a href="https://example.test/first?x=1&amp;y=2" data-logos-citation="true" rel="noopener noreferrer">Один источник</a>',document)
+        self.assertIn('<a href="https://example.test/second" data-logos-citation="true" rel="noopener noreferrer">Другой источник</a>',document)
+        self.assertNotIn('https://example.test/unmarked',document);self.assertNotIn('BAD_EVENT',document);self.assertNotIn('BAD_JS',document)
+        api_body,_=call('/api/public/v1/sites/logos/publications/'+main,200)
+        reading=json.loads(api_body)['item']['content']
+        self.assertIn('data-logos-citation="true" rel="noopener noreferrer">Один источник</a>',reading)
+        self.assertIn('data-logos-citation="true" rel="noopener noreferrer">Другой источник</a>',reading)
+        self.assertNotIn('https://example.test/unmarked',reading);self.assertNotIn('BAD_EVENT',reading);self.assertNotIn('BAD_JS',reading)
+
         self.assertIn('logos-section-section-one',document)
         self.assertIn('Проверенный источник',document)
         ld=json.loads(''.join(head.data))

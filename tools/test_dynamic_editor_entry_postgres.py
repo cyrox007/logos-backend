@@ -99,6 +99,7 @@ http {{
   location ^~ /api/editor/ {{ proxy_pass http://logos_editor_backend; {proxy_headers} }}
   location ^~ /api/ {{ return 404; }}
   location ^~ /static/ {{ proxy_pass http://logos_public_backend; {proxy_headers} }}
+  location ^~ /logos-editor-assets/ {{ return 200 "legacy asset fixture"; }}
   location / {{ proxy_pass http://logos_public_backend; {proxy_headers} }}
   include {routing};
  }}
@@ -155,7 +156,7 @@ http {{
                 cookie=SimpleCookie(h['Set-Cookie'])['__Secure-logos-qr'];return v['id'],{**same,'Cookie':cookie.key+'='+cookie.value}
             old_qr,_=qr(old)
             # Neither spoofed origin, missing confirmation, unknown fields nor reserved paths may write.
-            for bad_path in ('/catalog','/api','/static','/nested/path','/foo%2fbar','https://outside.invalid'):
+            for bad_path in ('/catalog','/api','/static','/logos-editor-assets','/nested/path','/foo%2fbar','https://outside.invalid'):
                 call(endpoint,422,'PUT',{'path':bad_path,'expected_version':1,'confirm':True},ah)
             call(endpoint,422,'PUT',{'path':paths[0],'expected_version':1,'confirm':False},ah)
             call(endpoint,403,'PUT',{'path':paths[0],'expected_version':1,'confirm':True},{**ah,'Origin':'https://outside.invalid'})
@@ -174,8 +175,9 @@ http {{
                 _,body,h=call(old+suffix,404);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
             for p in ('/','/catalog','/robots.txt','/sitemap.xml','/api/public/v1/sites/logos/settings'):
                 _,body,_=call(p,200);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
-            for p in ('/catalog/no-such-fixture','/api/unknown','/api/editor/unknown','/api/public/v1/sites/logos/unknown','/static/no-such-fixture','/some-unknown-route',active+'/unknown',active+'/drafts/invalid'):
+            for p in ('/catalog/no-such-fixture','/api/unknown','/api/editor/unknown','/api/public/v1/sites/logos/unknown','/logos-editor-assets','/static/no-such-fixture','/some-unknown-route',active+'/unknown',active+'/drafts/invalid'):
                 _,body,_=call(p,404);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
+            self.assertEqual(call('/logos-editor-assets/settings',200)[1],b'legacy asset fixture')
             call(active,403,'POST',{},same);call(api+'/me',401,headers=same);call(api+'/me',403,headers={'Origin':'https://outside.invalid'})
             self.assertEqual(json.loads(call(api+'/me',200,headers=ah)[1])['uid'],str(admin))
             self.assertEqual(json.loads(call(api+'/me',200,headers=eh)[1])['uid'],str(editor))

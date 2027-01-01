@@ -3,7 +3,7 @@ import re
 
 DEFAULT_EDITOR_ENTRY = "/editor"
 _RESERVED = frozenset({
-    "api", "static", "js", "css", "img", "fonts", "assets", "auth",
+    "api", "static", "js", "css", "img", "fonts", "assets", "auth", "logos-editor-assets",
     "catalog", "materials", "lecture", "authors", "projects", "works",
     "sources", "info", "dictionary", "openapi", "docs", "redoc",
     "robots", "sitemap", "favicon",

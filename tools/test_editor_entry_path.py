@@ -13,7 +13,7 @@ class EditorEntryConfiguration(TestCase):
         values = ('', '/', '/ab', '/editor/', '/nested/path', '/EDITOR', '/a%2fb',
                   '//example.invalid', 'https://example.invalid', '/workspace?q=x',
                   '/workspace#qr', '/workspace\n', '/workspace\\', '/' + 'a' * 65,
-                  '/catalog', '/api', '/static', '/assets', '/js', '/docs', '/auth',
+                  '/catalog', '/api', '/static', '/assets', '/js', '/docs', '/auth', '/logos-editor-assets',
                   '/materials', '/lecture', '/authors', '/projects', '/works',
                   '/sources', '/info', '/dictionary', '/robots', '/sitemap')
         for value in values:
@@ -29,6 +29,6 @@ class EditorEntryConfiguration(TestCase):
         for suffix in ('','/','/categories','/settings','/collections','/drafts/'+uid,'/drafts/'+uid+'/'):
             self.assertEqual(entry_candidate(root+suffix),root)
         for value in (root+'//',root+'/settings//',root+'/drafts/invalid',root+'/drafts/'+'-'*36,root+'/admin',
-                      '/catalog/settings','/api/editor','/auth/login','/js','/assets','/custom-static/settings',
+                      '/catalog/settings','/api/editor','/auth/login','/js','/assets','/logos-editor-assets/settings','/custom-static/settings',
                       '/workspace%2fsettings','/workspace-fixture?x=1'):
             self.assertIsNone(entry_candidate(value,static_url='/custom-static'),value)

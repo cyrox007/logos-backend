@@ -21,7 +21,7 @@ DEFAULTS = {
     'seo_title':'Православие и Логос — православная библиотека',
     'seo_description':'Священное Писание, святоотеческие толкования, богослужение и история Православной Церкви.',
     'contact_email':'', 'home_latest_limit':6, 'editorial_review_required':False,
-    'menu':None, 'footer_menu':None, 'home_featured_ids':[],
+    'menu':None, 'footer_menu':None, 'home_featured_ids':[], 'metrica_counter_id':None,
 }
 # Match the existing client fallback; keep the stored None/explicit menu unchanged.
 DEFAULT_MENU = (
@@ -30,6 +30,14 @@ DEFAULT_MENU = (
 )
 PUBLIC_KEYS = set(DEFAULTS)-{'editorial_review_required','home_featured_ids'}
 _SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+_METRICA_COUNTER = re.compile(r'[1-9][0-9]{0,9}')
+
+def _metrica_counter(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _METRICA_COUNTER.fullmatch(value):
+        raise ValueError('Некорректный номер счётчика')
+    return value
 
 class SettingsConflict(ValueError):
     pass
@@ -57,6 +65,11 @@ def _with_root_rubrics(db, configured):
 def read_settings(db, *, public=False):
     row = db.execute(select(SETTINGS).where(SETTINGS.c.id == 1)).mappings().one()
     values = {**DEFAULTS, **row['values']}
+    # A manually damaged/legacy value must never enable a third-party script.
+    try:
+        values['metrica_counter_id'] = _metrica_counter(values['metrica_counter_id'])
+    except ValueError:
+        values['metrica_counter_id'] = None
     logo=db.execute(select(LOGO.c.id,LOGO.c.alt_text,LOGO.c.source_asset_id).where(LOGO.c.site_id==1)).one_or_none()
     if public:
         visible = {row['slug'] for row in list_info_pages(db, public=True)}
@@ -102,7 +115,7 @@ def write_settings(db, payload):
     if not isinstance(payload,dict) or set(payload)!={'expected_version','values'} or type(payload['expected_version']) is not int:
         raise ValueError('Некорректные настройки')
     values=payload['values']
-    if not isinstance(values,dict) or set(values)!=set(DEFAULTS):
+    if not isinstance(values,dict) or set(values) not in (set(DEFAULTS), set(DEFAULTS)-{'metrica_counter_id'}):
         raise ValueError('Неизвестные настройки')
     limits={'site_name':80,'wordmark':32,'tagline':100,'footer_description':500,'footer_title':120,
             'footer_credit':120,'home_description':500,'seo_title':255,'seo_description':500,'contact_email':254}
@@ -115,7 +128,12 @@ def write_settings(db, payload):
     result.update({k:_menu(values[k]) for k in ('menu','footer_menu')})
     from components.editorial_relationships import _ids, public_targets
     featured=_ids(values['home_featured_ids'],12)
-    existing=set(read_settings(db)['values']['home_featured_ids'])
+    current=read_settings(db)['values']
+    # Previous clients omitted this optional key; preserve the saved counter in
+    # their full settings update. The version CAS below still detects concurrent
+    # enable/disable and all other settings changes.
+    result['metrica_counter_id']=_metrica_counter(values.get('metrica_counter_id',current['metrica_counter_id']))
+    existing=set(current['home_featured_ids'])
     new=set(featured)-existing
     if {r['id'] for r in public_targets(db,sorted(new))}!=new:
         raise ValueError('Выберите опубликованные материалы')

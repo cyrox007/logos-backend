@@ -92,6 +92,18 @@ class CitationReadingContract(TestCase):
         self.assertEqual(render_reading_html('<img data-logos-citation="true" src="https://example.test/image.png" alt="image">'), '')
         self.assertEqual(render_reading_html('<a data-logos-citation="true" href="#anchor">Внутренняя</a>'), '<a href="#logos-section-anchor">Внутренняя</a>')
 
+    def test_citation_authority_rejects_empty_userinfo_but_not_at_in_resource(self):
+        for url in ('https://@example.test/', 'https://:@example.test/'):
+            with self.subTest(url=url):
+                raw = f'<p><a data-logos-citation="true" href="{url}">Текст</a></p>'
+                self.assertEqual(render_reading_html(raw), '<p>Текст</p>')
+                self.assertEqual(render_draft_html(None, raw), '<p>Текст</p>')
+        url = 'https://example.test/a@b?x=c@d#source@e'
+        raw = f'<a data-logos-citation="true" href="{url}">Источник</a>'
+        expected = f'<a href="{url}" data-logos-citation="true" rel="noopener noreferrer">Источник</a>'
+        self.assertEqual(render_reading_html(raw), expected)
+        self.assertEqual(render_draft_html(None, raw), expected)
+
     def test_only_unique_valid_ids_on_allowed_targets_are_preserved(self):
         article = (
             '<h2 id="unique">Заголовок</h2><p id="unique">Дубль заголовка</p>'

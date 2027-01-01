@@ -732,7 +732,8 @@ class _ReadingHtml(HTMLParser):
             return None
         try:
             parsed = urlsplit(value)
-            if "%" in parsed.netloc or re.search(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", value, re.I):
+            if ("%" in parsed.netloc or "@" in parsed.netloc
+                    or re.search(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", value, re.I)):
                 return None
             return safe_url(value) or None
         except ValueError:

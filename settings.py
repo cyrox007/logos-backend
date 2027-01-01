@@ -15,6 +15,9 @@ class Config:
     STATICS_FILEPATH: str = os.environ.get("STATICS_DIRNAME")
     STATICS_URLPATH: str = '/' + str(STATICS_FILEPATH)
     EDITOR_PATH: str = validate_editor_entry(os.environ.get('LOGOS_EDITOR_PATH'), static_url=STATICS_URLPATH)
+    EDITOR_DYNAMIC_PATH: bool = os.environ.get('LOGOS_EDITOR_DYNAMIC_PATH', '0') == '1'
+    if os.environ.get('LOGOS_EDITOR_DYNAMIC_PATH', '0') not in ('0','1'):
+        raise ValueError('Invalid LOGOS_EDITOR_DYNAMIC_PATH')
 
     DB_HOST: str = os.environ.get('DB_HOST')
     DB_PORT: int = os.environ.get('DB_PORT')

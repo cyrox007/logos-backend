@@ -18,7 +18,9 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from components.editorial_drafts import CATEGORY
-from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
+from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry, entry_candidate
+from components.editor_entry_settings import current_entry, EntryUnavailable
+from database import Database
 from handlers.main import handlers as api
 from settings import config
 
@@ -224,7 +226,7 @@ class PublicPageHost:
         self.editor_enabled = editor_enabled
         self.editor_path = validate_editor_entry(editor_path)
 
-    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False, editor_entry=False):
+    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False, editor_entry=False, editor_entry_path=None):
         noindex = noindex or status != 200
         head = '<title>'+escape(title)+'</title>'+_meta('description', description)+_meta('logos-canonical-origin',self.origin)
         if noindex:
@@ -232,7 +234,7 @@ class PublicPageHost:
         # The editor bundle can safely reject old/unknown paths even on its own HTML 404.
         # The configured entry is exposed only in the actual editor shell, never public pages.
         if self.editor_enabled:
-            head += _meta('logos-editor-entry-path', self.editor_path if editor_entry else '')
+            head += _meta('logos-editor-entry-path', (editor_entry_path or self.editor_path) if editor_entry else '')
         if path is not None and status==200:
             url = self.origin + path
             head += '<link rel="canonical" href="'+escape(url,quote=True)+'">'
@@ -513,7 +515,7 @@ class PublicPageHost:
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
 
-def install_public_pages(app, dist, editor_enabled=False, editor_path=DEFAULT_EDITOR_ENTRY):
+def install_public_pages(app, dist, editor_enabled=False, editor_path=DEFAULT_EDITOR_ENTRY, dynamic_entry=False):
     host=PublicPageHost(dist,editor_enabled,editor_path)
     for name in ('js','css','img','fonts','assets'):
         folder=host.dist/name
@@ -544,7 +546,7 @@ def install_public_pages(app, dist, editor_enabled=False, editor_path=DEFAULT_ED
     paths={'/':home,'/catalog':catalog,'/materials':materials,'/catalog/{slug}':category,'/catalog/{category}/{slug}':publication,'/authors/{uid}':author,
         '/lecture':old_catalog,'/lecture/{slug}':old_category,'/lecture/{category}/{slug}':old_publication,
         '/projects/{slug}':project,'/works/{identifier}':work,'/sources/{identifier}':source,'/sources':sources,'/info/{slug}':info,'/dictionary':dictionary,'/sitemap.xml':sitemap,'/robots.txt':robots}
-    if editor_enabled:
+    if editor_enabled and not dynamic_entry:
         paths.update({host.editor_path:editor, host.editor_path+'/categories':editor, host.editor_path+'/drafts/{uid}':editor_draft,
                       host.editor_path+'/settings':editor, host.editor_path+'/collections':editor})
     for path,endpoint in paths.items():
@@ -552,6 +554,21 @@ def install_public_pages(app, dist, editor_enabled=False, editor_path=DEFAULT_ED
         if path not in ('/','/sitemap.xml','/robots.txt'):
             app.add_api_route(path+'/',endpoint,methods=['GET','HEAD'],include_in_schema=False)
     def unknown(request:Request,path:str):
+        if editor_enabled and dynamic_entry:
+            # Never render an editor bundle or expose the configured prefix on a
+            # nonmatching candidate. DB failure fails closed, not to the env path.
+            headers={'X-Robots-Tag':'noindex, nofollow','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}
+            candidate=entry_candidate(request.url.path,static_url=config.STATICS_URLPATH)
+            if candidate is None:
+                return Response(status_code=404,headers=headers)
+            try:
+                with Database.connect_database(editor=True) as db:
+                    active=current_entry(db,static_url=config.STATICS_URLPATH)['path']
+            except (SQLAlchemyError,EntryUnavailable):
+                return Response(status_code=503,headers=headers)
+            if candidate != active:
+                return Response(status_code=404,headers=headers)
+            return host.render(request,title='Редакция | Logos',body='',noindex=True,editor_entry=True,editor_entry_path=active)
         if path.startswith(('api/','static/')):
             return JSONResponse({'detail':'Not Found'},status_code=404,headers={'X-Robots-Tag':'noindex, nofollow','Cache-Control':'no-store'})
         return host.error(request,404)

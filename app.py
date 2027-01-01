@@ -32,9 +32,22 @@ def create_app() -> FastAPI:
     frontend_dist = os.environ.get('LOGOS_FRONTEND_DIST', '').strip()
     main_router.install(app, frontend_hosted=bool(frontend_dist))
     auth_router.install(app)
+    editor_enabled = os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)
+    if config.EDITOR_DYNAMIC_PATH:
+        from components.editor_entry_settings import current_entry, EntryUnavailable
+        from database import Database
+        from sqlalchemy.exc import SQLAlchemyError
+        if not (frontend_dist and editor_enabled):
+            raise ValueError('Dynamic editor entry requires the dedicated editor host')
+        try:
+            with Database.connect_database(editor=True) as db:
+                current_entry(db, static_url=config.STATICS_URLPATH)
+        except (SQLAlchemyError, EntryUnavailable):
+            raise RuntimeError('Dynamic editor entry is not initialized or unavailable') from None
     if frontend_dist:
         from handlers.main.public_pages import install_public_pages
-        install_public_pages(app, frontend_dist, editor_enabled=(os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)), editor_path=config.EDITOR_PATH)
+        install_public_pages(app, frontend_dist, editor_enabled=editor_enabled, editor_path=config.EDITOR_PATH,
+                             dynamic_entry=config.EDITOR_DYNAMIC_PATH)
     """ profile_router.install(app)
     event_router.install(app) """
     return app

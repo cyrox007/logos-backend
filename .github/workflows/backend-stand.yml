@@ -179,6 +179,14 @@ jobs:
             echo 'Unexpected skipped editor contract test'
             exit 1
           fi
+      - name: Verify live editor entry through isolated Nginx HTTPS and PostgreSQL
+        env:
+          DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends nginx
+          export LOGOS_EDITOR_TEST_DSN="postgresql://$DB_USER:$DB_PASSWORD@$DB_HOST:$DB_PORT/$DB_NAME"
+          python -m unittest discover -s tools -p 'test_dynamic_editor_entry_postgres.py' -v
       - name: Rehearse forward migration and backup restore in isolated databases
         env:
           DB_PORT: ${{ job.services.postgres.ports[5432] }}

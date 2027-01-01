@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from components.auth.editor_permissions import require_editor_permission, EditorPermissionDenied
 from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
+from components.editor_entry_settings import current_entry, read_entry, write_entry, EntryUnavailable, EntryConflict
 from components.auth import editor_admin
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
@@ -111,8 +112,10 @@ def _qr_operation(func, *args):
         return func(db, *args)
 
 
-def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY):
+def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY, dynamic_entry=False, static_url=None):
     with Database.connect_database(editor=True) as db, db.begin():
+        if dynamic_entry:
+            editor_path = current_entry(db, static_url=static_url)['path']
         request_id, secret = start_qr_login(db, old_browser)
     # Фрагмент не попадает в HTTP-запросы. Секрет браузера в QR не передаётся.
     url = f"{origin}{editor_path}#qr={request_id}"
@@ -317,7 +320,7 @@ def _history(token, publication_id, *, before=None, version=None):
         return result
 
 
-def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
+def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None):
     editor_path = validate_editor_entry(editor_path)
     parts = _origin_parts(origin)
     if parts is None:
@@ -379,8 +382,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
         if delay is not None:
             return _error(429, "Слишком много запросов", **{"Retry-After": str(delay)})
         try:
-            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE), editor_path)
-        except SQLAlchemyError:
+            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE), editor_path, dynamic_entry, static_url)
+        except (SQLAlchemyError,EntryUnavailable):
             return _error(503, "Вход редактора временно недоступен")
         response = JSONResponse(payload, status_code=201, headers=_PRIVATE_HEADERS)
         response.set_cookie(_QR_COOKIE, secret, max_age=int(QR_LIFETIME.total_seconds()),
@@ -686,6 +689,41 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
     @router.put("/settings")
     async def editor_settings(request: Request):
         return await site_configuration(request,"settings")
+
+    @router.get('/settings/entry')
+    @router.put('/settings/entry')
+    async def editor_entry_settings(request: Request):
+        read = request.method == 'GET'
+        if not allowed(request, same_origin_read=read):
+            return _error(403, 'Настройки доступны только на сайте Логоса')
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, 'Сессия редактора недействительна')
+        if request.query_params:
+            return _error(422, 'Некорректные параметры настройки')
+        payload = None
+        if not read:
+            payload,error=await _read_json(request,1024)
+            if error is not None:
+                return error
+        def perform():
+            with Database.connect_database(editor=True) as db, db.begin():
+                if read:
+                    return read_entry(db,token,dynamic=dynamic_entry,configured_path=editor_path,static_url=static_url)
+                return write_entry(db,token,payload,dynamic=dynamic_entry,static_url=static_url)
+        try:
+            result=await run_in_threadpool(perform)
+        except EditorPermissionDenied:
+            return _error(403,'Недостаточно редакционных полномочий')
+        except EditorAccessDenied:
+            return _error(401,'Сессия редактора недействительна')
+        except EntryConflict as error:
+            return _error(409,str(error))
+        except ValueError:
+            return _error(422,'Проверьте адрес и подтвердите изменение')
+        except (SQLAlchemyError,EntryUnavailable):
+            return _error(503,'Редакционный адрес временно недоступен')
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
 
     @router.put("/settings/logo")
     async def editor_logo(request: Request):

@@ -18,3 +18,19 @@ def validate_editor_entry(value=None, *, static_url=None):
             or static_url and path == "/" + static_url.lstrip("/").split("/", 1)[0]):
         raise ValueError("Invalid LOGOS_EDITOR_PATH: use a non-reserved single URL segment")
     return path
+
+
+def entry_candidate(path, *, static_url=None):
+    """Only the existing editor HTML route shapes; never a public/API root."""
+    if not isinstance(path, str) or not path.startswith('/') or '//' in path:
+        return None
+    # Accept at most the single historical optional trailing slash.
+    clean = path[:-1] if path.endswith('/') else path
+    root, _, suffix = clean[1:].partition('/')
+    try:
+        entry = validate_editor_entry('/'+root, static_url=static_url)
+    except ValueError:
+        return None
+    if suffix in ('', 'categories', 'settings', 'collections') or re.fullmatch(r'drafts/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', suffix):
+        return entry
+    return None

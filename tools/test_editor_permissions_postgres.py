@@ -127,6 +127,29 @@ class RoleContract(TestCase):
         self.assertEqual(public("/settings",200,legacy_token)["settings"],exposed)
         self.assertEqual(call("GET","/settings",200,admin_token)[1]["values"]["menu"],changed["menu"])
         self.assertEqual(exposed["featured_materials"][0]["slug"],"stable-fixture")
+        # Counter is optional, inert by default and changed only by the existing
+        # administrator CAS. No custom scripts, IDs in URL form, or old-client loss.
+        self.assertIsNone(exposed["metrica_counter_id"])
+        enabled={**changed,"metrica_counter_id":"123456789"}
+        candidate={"expected_version":saved["version"],"values":enabled}
+        call("PUT","/settings",401,body=candidate)
+        call("PUT","/settings",403,legacy_token,candidate)
+        call("PUT","/settings",403,admin_token,candidate,source="https://elsewhere.test")
+        for invalid in ("", "0", "0123", "123.4", "12 34", "12345678901", "https://mc.yandex.ru/12", "<script>", 123, True, {}):
+            call("PUT","/settings",422,admin_token,{**candidate,"values":{**enabled,"metrica_counter_id":invalid}})
+        _, configured=call("PUT","/settings",200,admin_token,candidate)
+        self.assertEqual(configured["values"]["metrica_counter_id"],"123456789")
+        self.assertEqual(public("/settings",200)["settings"]["metrica_counter_id"],"123456789")
+        call("PUT","/settings",409,admin_token,candidate)
+        legacy_values={key:value for key,value in enabled.items() if key!="metrica_counter_id"}
+        _, retained=call("PUT","/settings",200,admin_token,{"expected_version":configured["version"],"values":legacy_values})
+        self.assertEqual(retained["values"]["metrica_counter_id"],"123456789")
+        self.assertEqual(public("/settings",200)["settings"]["metrica_counter_id"],"123456789")
+        call("PUT","/settings",409,admin_token,{"expected_version":configured["version"],"values":{**enabled,"metrica_counter_id":None}})
+        _, saved=call("PUT","/settings",200,admin_token,{"expected_version":retained["version"],"values":{**enabled,"metrica_counter_id":None}})
+        self.assertIsNone(public("/settings",200)["settings"]["metrica_counter_id"])
+        self.assertNotIn("editorial_review_required",public("/settings",200)["settings"])
+        self.assertNotIn("home_featured_ids",public("/settings",200)["settings"])
         info={"slug":prefix,"title":"Информация","seo_title":"","seo_description":"","text":"Только синтетические данные","is_published":False,"expected_version":0}
         call("PUT","/pages",403,legacy_token,info)
         _, stored=call("PUT","/pages",200,admin_token,info)

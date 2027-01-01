@@ -90,12 +90,6 @@ def _link(path, label):
     return f'<a href="{escape(path, quote=True)}">{escape(str(label))}</a>'
 
 
-def _main_navigation(settings):
-    from components.site_settings import resolved_menu
-    return '<nav aria-label="Основная навигация">' + ' | '.join(
-        _link(row['path'], row['label']) for row in resolved_menu(settings.get('menu'))) + '</nav>'
-
-
 def _header(content):
     return '<main class="container"><nav class="breadcrumbs" aria-label="Навигация">' + ' | '.join((_link('/', 'Главная'), _link('/catalog','Каталог знаний'),_link('/materials','Все материалы'))) + '</nav>' + content + '</main>'
 
@@ -258,7 +252,8 @@ class PublicPageHost:
             if navigation_settings is None:
                 settings_status, settings_result = _call(api.get_public_settings)
                 navigation_settings = settings_result['settings'] if settings_status==200 else {}
-            body = _main_navigation(navigation_settings) + body
+            from handlers.main.public_shell import public_shell
+            body = public_shell(body, navigation_settings, path)
         html = re.sub(r'</head>',lambda _:head+'</head>',self.template,count=1,flags=re.I)
         html = _MOUNT.sub(lambda _:'<div id="app">'+body+'</div>',html,count=1)
         headers={'Cache-Control':'no-store' if noindex else 'no-cache','X-Content-Type-Options':'nosniff'}
@@ -289,8 +284,6 @@ class PublicPageHost:
             return self.error(request,503)
         path='/'
         title=settings.get('seo_title',TITLE); description=settings.get('seo_description',DESCRIPTION)
-        logo=settings.get('logo_image')
-        brand='<img src="'+escape(logo['url'],quote=True)+'" alt="'+escape(logo['alt'],quote=True)+'" width="64" height="64">' if logo else ''
         featured=settings.get('featured_materials') or []
         cards=[{**row,'category':{'slug':row['category_slug']}} for row in featured] if featured else payload['latest_publications']
         section='Рекомендуемые материалы' if featured else 'Новые материалы'
@@ -298,7 +291,7 @@ class PublicPageHost:
         entrances='<form action="/materials" method="get"><label>Поиск по архиву <input name="q" maxlength="160"></label><button>Найти</button></form><p>'+_link('/materials?origin=author','Авторские работы')+' · '+_link('/materials?origin=archive','Архивные материалы')+' · '+_link('/dictionary','Словарь')+' · '+_link('/sources','Источники')+'</p>'
         if projects:
             entrances+='<h2>Спецпроекты и пособия</h2><ul>'+''.join('<li>'+_link('/projects/'+segment(row['slug']),row['title'])+'</li>' for row in projects)+'</ul>'
-        return self.render(request,title=title,description=description,path=path,body=_header(brand+'<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p>'+entrances+'<h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description},navigation_settings=settings)
+        return self.render(request,title=title,description=description,path=path,body=_header('<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p>'+entrances+'<h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)+'<section id="principles"><h2>Писание и жизнь Церкви</h2><p>В библиотеке собраны материалы для чтения Священного Писания и знакомства с православным вероучением. В статьях можно найти ссылки на святоотеческие толкования и другие церковные источники.</p></section>'),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description},navigation_settings=settings)
 
     def project(self,request,slug):
         status,payload=_call(api.get_public_collection,slug)

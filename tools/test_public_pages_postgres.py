@@ -156,6 +156,64 @@ class PublicPagesHTTPContract(TestCase):
         self.assertTrue(only_roots['menu']);self.assertTrue(all(r['path'].startswith('/catalog/') for r in only_roots['menu']))
         self.assertEqual(html_menu('/'),only_roots['menu'])
 
+    def test_public_shell_uses_public_brand_footer_and_native_search(self):
+        target=make_url(_DSN)
+        self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
+        self.assertEqual(urlsplit(_ORIGIN).hostname,target.host)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        engine=create_engine(target);self.addCleanup(engine.dispose)
+        with engine.begin() as conn:
+            saved=conn.execute(text('SELECT values FROM site_settings WHERE id=1')).scalar_one()
+            changed=saved|{'site_name':'Библиотека <стенд>', 'wordmark':'Логос <стенд>', 'tagline':'Редакция & архив',
+                           'footer_description':'Описание <стенд>', 'footer_title':'Подвал стенда', 'footer_credit':'Кредит стенда',
+                           'contact_email':'fixture@example.invalid', 'menu':[], 'footer_menu':[{'label':'Все материалы','path':'/materials'}]}
+            conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb) WHERE id=1'),{'data':json.dumps(changed)})
+        from io import BytesIO
+        from PIL import Image
+        from sqlalchemy.orm import Session
+        from components.editorial_media import prepare_editor_image,store_editor_image
+        from components.site_settings import change_logo,read_settings
+        logo_bytes=BytesIO();Image.new('RGB',(2,2)).save(logo_bytes,format='PNG')
+        with Session(engine) as db,db.begin():
+            self.assertIsNone(read_settings(db)['logo'])
+            logo_id=store_editor_image(db,prepare_editor_image(logo_bytes.getvalue(),'image/png','shell-fixture.png'))['id']
+            version=read_settings(db)['version']
+            change_logo(db,{'expected_version':version,'asset_id':logo_id,'confirm_public':True,'alt':'Логотип стенда'})
+            logo=read_settings(db,public=True)['logo_image']
+        def restore():
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM site_logo_snapshot WHERE site_id=1'))
+                conn.execute(text('DELETE FROM media_assets WHERE id=:uid'),{'uid':logo_id})
+                conn.execute(text('UPDATE site_settings SET values=CAST(:data AS jsonb), version=:version WHERE id=1'),{'data':json.dumps(saved),'version':version})
+        self.addCleanup(restore)
+        def read(path,status=200):
+            try:r=opener.open(Request(_ORIGIN+path),timeout=7)
+            except HTTPError as exc:r=exc
+            with r:self.assertEqual(r.status,status);return r.read().decode(),r.headers
+        for path in ('/','/catalog','/materials','/dictionary','/sources'):
+            document,_=read(path)
+            self.assertEqual(document.count('class="site-header"'),1)
+            self.assertEqual(document.count('class="footer"'),1)
+            self.assertEqual(document.count('class="site-shell public-prerender"'),1)
+            self.assertEqual(document.count('aria-label="Основная навигация"'),1)
+            self.assertIn('Логос &lt;стенд&gt;',document)
+            self.assertIn('Редакция &amp; архив',document)
+            self.assertEqual(document.count('class="site-header__brand-mark site-header__brand-image"'),1)
+            self.assertIn('src="'+logo['url']+'" alt="Логотип стенда"',document)
+            self.assertNotIn(logo_id,document)
+            self.assertIn('Описание &lt;стенд&gt;',document)
+            self.assertIn('mailto:fixture@example.invalid',document)
+            self.assertIn('aria-label="Навигация внизу страницы"><a href="/materials">Все материалы</a></nav>',document)
+            self.assertNotIn('Логос <стенд>',document)
+            self.assertEqual(len(HeadData(document).canonical),1)
+        home,_=read('/')
+        self.assertIn('<form action="/materials" method="get">',home)
+        self.assertIn('name="q"',home);self.assertIn('id="principles"',home)
+        query,headers=read('/materials?q=fixture')
+        self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow');self.assertIn('public-prerender',query)
+        missing,headers=read('/nonexistent-public-fixture',404)
+        self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow');self.assertNotIn('public-prerender',missing)
+
     def test_real_canonical_statuses_prerender_and_index(self):
         target=make_url(_DSN)
         self.assertEqual(target.host,'127.0.0.1')

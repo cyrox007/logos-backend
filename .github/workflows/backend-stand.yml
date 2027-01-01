@@ -147,6 +147,7 @@ jobs:
           curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
             --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
           python -m unittest discover -s tools -p 'test_public_pages_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          python -m unittest discover -s tools -p 'test_public_media_search_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_publication_pdf_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_archive_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
 

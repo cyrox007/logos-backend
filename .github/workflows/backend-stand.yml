@@ -134,6 +134,7 @@ jobs:
           curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
             --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
           python -m unittest discover -s tools -p 'test_editorial_media_extended_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          python -m unittest discover -s tools -p 'test_editorial_article_import_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           # L12: actual TCP HTTPS pre-render over the same isolated PostgreSQL.
           kill "$server"
           wait "$server" || true

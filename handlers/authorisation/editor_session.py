@@ -19,6 +19,7 @@ from components.auth.editor_permissions import require_editor_permission, Editor
 from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
 from components.editor_entry_settings import current_entry, read_entry, write_entry, EntryUnavailable, EntryConflict
 from components.auth import editor_admin
+from components import editorial_article_import as article_import
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -920,6 +921,102 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         except SQLAlchemyError:
             return _error(503, "Не удалось создать рубрику")
         return JSONResponse(result, status_code=201, headers=_PRIVATE_HEADERS)
+
+    def _import_operation(token, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            context = require_editor_permission(db, token, "users")
+            if context.role != "admin" or not {"read", "create", "write", "media_write"} <= set(context.permissions):
+                raise EditorPermissionDenied
+            result = operation(db, context.uid, *args)
+            if resolve_editor(db, token) != context.uid:
+                raise EditorAccessDenied("Нет действующей редакционной сессии")
+            return result
+
+    def _import_error(code, status=422):
+        messages = {"import_invalid": "Проверьте HTML, изображения и контрольные суммы",
+                    "import_conflict": "Импорт уже завершён, занят или параметры изменились",
+                    "import_incomplete": "Загрузите все изображения перед сохранением черновика",
+                    "import_quota": "Закрытая медиатека заполнена",
+                    "import_not_found": "Импорт не найден или срок хранения истёк"}
+        return JSONResponse({"detail": messages[code], "code": code}, status_code=status, headers=_PRIVATE_HEADERS)
+
+    async def import_response(request, operation, *args, body=None):
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Импорт доступен только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        if request.query_params or request.headers.get("content-encoding"):
+            return _import_error("import_invalid")
+        try:
+            if body == "json":
+                # Reject unauthorized clients before reading a large body.
+                await run_in_threadpool(_import_operation, token, lambda db, owner: None)
+                payload, error = await _read_json(request, _MAX_INITIAL_DRAFT_BODY)
+                if error is not None:
+                    return error
+                args = (payload,)
+            elif body == "image":
+                mime = request.headers.get("content-type", "").strip().lower()
+                if mime not in {"image/png", "image/jpeg", "image/webp"}:
+                    return _error(415, "Допустимы PNG, JPEG и WebP")
+                await run_in_threadpool(_import_operation, token, lambda db, owner: None)
+                try:
+                    upload_slots.acquire_nowait()
+                except WouldBlock:
+                    return _error(429, "Загрузка занята. Попробуйте позже", **{"Retry-After": "2"})
+                try:
+                    raw, error = await _read_body(request, MAX_IMAGE_BYTES, timeout=15)
+                    if error is not None:
+                        return error
+                    result = await run_in_threadpool(_import_operation, token, operation, *args, raw, mime)
+                finally:
+                    upload_slots.release()
+                return JSONResponse(result, headers=_PRIVATE_HEADERS)
+            result = await run_in_threadpool(_import_operation, token, operation, *args)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except article_import.ImportError as exc:
+            code = exc.code
+            return _import_error(code, 404 if code == "import_not_found" else 422 if code == "import_invalid" else 409)
+        except (DraftCreationConflict, PublicationSlugTaken):
+            return _import_error("import_conflict", 409)
+        except MediaLibraryFull:
+            return _import_error("import_quota", 409)
+        except (DraftCategoryInvalid, DraftImageInvalid, ValueError, RecursionError, TypeError):
+            return _import_error("import_invalid")
+        except SQLAlchemyError:
+            return _error(503, "Импорт временно недоступен")
+        if operation is article_import.status and result is None:
+            return _import_error("import_not_found", 404)
+        if operation is article_import.discard:
+            return Response(status_code=204, headers=_PRIVATE_HEADERS)
+        if operation is article_import.begin:
+            value, created = result
+            return JSONResponse(value, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/article-imports")
+    async def begin_article_import(request: Request):
+        return await import_response(request, article_import.begin, body="json")
+
+    @router.get("/article-imports/{uid}")
+    async def get_article_import(request: Request, uid: str):
+        return await import_response(request, article_import.status, uid)
+
+    @router.put("/article-imports/{uid}/images/{key}")
+    async def upload_article_import_image(request: Request, uid: str, key: str):
+        return await import_response(request, article_import.upload, uid, key, body="image")
+
+    @router.post("/article-imports/{uid}/complete")
+    async def complete_article_import(request: Request, uid: str):
+        return await import_response(request, article_import.complete, uid)
+
+    @router.delete("/article-imports/{uid}")
+    async def discard_article_import(request: Request, uid: str):
+        return await import_response(request, article_import.discard, uid)
 
     @router.post("/drafts")
     async def post_draft(request: Request):

@@ -1267,7 +1267,7 @@ class InitialDraftHTTPContract(TestCase):
         self.context = ssl.create_default_context(cafile=os.environ["LOGOS_EDITOR_TEST_CERT"])
         self.engine = create_engine(target, connect_args={"options": "-c statement_timeout=5000"})
         self.addCleanup(self.engine.dispose)
-        self.users, self.tokens, self.authors = {}, {}, []
+        self.users, self.tokens, self.authors, self.assets = {}, {}, [], []
         self.category = uuid4()
         self.addCleanup(self._cleanup)
         with Session(self.engine) as db, db.begin():
@@ -1289,6 +1289,8 @@ class InitialDraftHTTPContract(TestCase):
                 conn.execute(text("DELETE FROM publications WHERE owner_uid=ANY(:ids)"), {"ids": list(self.users.values())})
             if self.authors:
                 conn.execute(text("DELETE FROM editorial_authors WHERE id=ANY(:ids)"), {"ids": self.authors})
+            if self.assets:
+                conn.execute(text("DELETE FROM media_assets WHERE id=ANY(:ids)"), {"ids": self.assets})
             conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": self.category})
             if self.users:
                 conn.execute(text("DELETE FROM users WHERE uid=ANY(:ids)"), {"ids": list(self.users.values())})
@@ -1444,3 +1446,145 @@ class InitialDraftHTTPContract(TestCase):
         rows = self.rows()
         self.assertEqual(len(rows), 2)
         self.assertTrue(all((r.draft_version, r.revisions) == (1, 1) for r in rows))
+
+    def status(self, payload, expected, *, path_uid=None, actor="owner", origin=None):
+        _, value = self.call("POST", f"/drafts/{path_uid or payload['uid']}/initial-status", expected,
+                             payload, actor=actor, origin=origin)
+        return value
+
+    def status_snapshot(self):
+        """Capture all fixture rows, not just owned drafts; status cannot write audit or sessions."""
+        with self.engine.connect() as conn:
+            return tuple(conn.execute(text(sql)).one() for sql in (
+                "SELECT count(*),coalesce(md5(string_agg(to_jsonb(p)::text,'' ORDER BY p.id)),'') FROM publications p",
+                "SELECT count(*),coalesce(md5(string_agg(to_jsonb(r)::text,'' ORDER BY publication_id,version)),'') FROM publication_draft_revisions r",
+                "SELECT count(*),coalesce(md5(string_agg(to_jsonb(a)::text,'' ORDER BY a.id)),'') FROM editor_admin_audit a",
+                "SELECT count(*),coalesce(md5(string_agg(to_jsonb(s)::text,'' ORDER BY s.session_uid)),'') FROM editor_sessions s",
+            ))
+
+    def test_initial_status_reads_exact_committed_snapshot_and_rejects_mismatch(self):
+        fields = {"name": "Автор проверки", "biography": "Исходная биография"}
+        _, author = self.call("POST", "/registry/authors", 201, fields)
+        self.authors.append(UUID(author["id"]))
+        payload = self.payload(content="<p>" + "Текст " * 1500 + "</p>", category_id=str(self.category),
+                               metadata={"author_ids": [author["id"]], "source_ids": [], "abstract": "Аннотация", "keywords": []})
+        _, created = self.call("POST", "/drafts", 201, payload)  # Simulated lost 201, actual commit.
+        self.call("PUT", f"/registry/authors/{author['id']}", 200,
+                  {**fields, "name": "Изменённый справочник", "expected_version": 1})
+        before = self.status_snapshot()
+        self.assertEqual(self.status(payload, 200), created)
+        self.assertEqual(self.status(dict(reversed(list(payload.items()))), 200), created)
+        self.assertEqual(self.call("GET", f"/drafts/{payload['uid']}", 200, actor="other")[1]["publication_id"], payload["uid"])
+        generic = {"detail": "Не удалось подтвердить создание черновика. Проверьте адрес и состояние сохранения.",
+                   "code": "draft_creation_conflict"}
+        for changed, actor in [(payload, "other"), ({**payload, "content": "Новый текст"}, "owner"),
+                               ({**payload, "slug": "other-slug"}, "owner"),
+                               ({**payload, "metadata": {**payload["metadata"], "abstract": "Иная аннотация"}}, "owner")]:
+            self.assertEqual(self.status(changed, 409, actor=actor), generic)
+        self.assertEqual(self.status({**payload, "uid": str(uuid4())}, 404), {"detail": "Черновик не найден", "code": "draft_creation_absent"})
+        self.assertEqual(self.status_snapshot(), before)
+        # An authorized edit or lifecycle transition never confirms the old first-save packet.
+        path = f"/drafts/{payload['uid']}"
+        self.call("PUT", path, 200, {"expected_version": 1, "title": "Новая версия", "content": "Новый текст"})
+        before = self.status_snapshot()
+        self.assertEqual(self.status(payload, 409), generic)
+        self.assertEqual(self.status_snapshot(), before)
+        second = self.payload()
+        self.call("POST", "/drafts", 201, second)
+        self.call("POST", f"/drafts/{second['uid']}/lifecycle", 200,
+                  {"operation": "archive", "expected_version": 1, "expected_state_version": 0})
+        before = self.status_snapshot()
+        self.assertEqual(self.status(second, 409), generic)
+        self.assertEqual(self.status_snapshot(), before)
+        legacy = self.call("POST", "/drafts", 201, {"slug": "legacy-status-" + str(uuid4()), "title": "Старая форма"})[1]
+        legacy_packet = self.payload(uid=legacy["publication_id"], title="Старая форма", content="")
+        before = self.status_snapshot()
+        self.assertEqual(self.status(legacy_packet, 409), generic)
+        self.assertEqual(self.status_snapshot(), before)
+
+    def test_initial_status_absence_even_for_rejected_frozen_payload_and_permissions(self):
+        absent = self.payload()
+        before = self.status_snapshot()
+        self.assertEqual(self.status(absent, 404), {"detail": "Черновик не найден", "code": "draft_creation_absent"})
+        # The original frozen request may now be rejected by the creation API;
+        # verification must still establish absence without re-validating registries.
+        for invalid in [{**absent, "category_id": str(uuid4())}, {**absent, "slug": "Неподходящий адрес"},
+                        {**absent, "title": ""}, {**absent, "content": "x" * (512 * 1024 + 1)},
+                        {**absent, "metadata": {"unrecognized": True}}, {**absent, "metadata": None}]:
+            self.call("POST", "/drafts", 422, invalid)
+            self.assertEqual(self.status(invalid, 404), {"detail": "Черновик не найден", "code": "draft_creation_absent"})
+        self.status(absent, 401, actor=None)
+        self.status(absent, 403, actor="corrector")
+        self.status(absent, 403, origin="https://invalid.test")
+        self.status(absent, 422, path_uid=str(uuid4()))
+        self.status({k: v for k, v in absent.items() if k != "content"}, 422)
+        self.status({**absent, "owner_uid": str(self.users["other"])}, 422)
+        self.status({**absent, "content": "x" * (2 * 1024 * 1024)}, 413)
+        self.assertEqual(self.status_snapshot(), before)
+        # A current role loss cannot confirm even the owner's unchanged packet.
+        own = self.payload()
+        self.call("POST", "/drafts", 201, own, actor="author")
+        self.assertEqual(self.status(own, 200, actor="author")["publication_id"], own["uid"])
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE editor_grants SET editor_role='corrector' WHERE user_uid=:uid"),
+                         {"uid": self.users["author"]})
+        before = self.status_snapshot()
+        self.status(own, 403, actor="author")
+        self.assertEqual(self.status_snapshot(), before)
+
+    def test_initial_status_concurrent_first_post_and_absence_conflict_are_safe(self):
+        payload = self.payload()
+        barrier = Barrier(2)
+        def create():
+            barrier.wait(timeout=5)
+            return self.call("POST", "/drafts", 201, payload)[1]
+        def check():
+            barrier.wait(timeout=5)
+            return self.call("POST", f"/drafts/{payload['uid']}/initial-status", (200, 404), payload)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            creation = executor.submit(create)
+            verification = executor.submit(check)
+            created = creation.result(timeout=12)
+            status, body = verification.result(timeout=12)
+        if status == 200:
+            self.assertEqual(body, created)
+        else:
+            self.assertEqual(body, {"detail": "Черновик не найден", "code": "draft_creation_absent"})
+        before = self.status_snapshot()
+        self.assertEqual(self.status(payload, 200), created)
+        self.conflict({**payload, "title": "Изменённое после отсутствия"})
+        self.assertEqual(self.status({**payload, "title": "Изменённое после отсутствия"}, 409)["code"], "draft_creation_conflict")
+        self.assertEqual(self.status_snapshot(), before)
+        row, = self.rows()
+        self.assertEqual((row.id, row.draft_version, row.revisions), (UUID(payload["uid"]), 1, 1))
+
+
+    def test_initial_status_rechecks_current_media_role_and_revoked_session(self):
+        from io import BytesIO
+        from PIL import Image
+        from components.editorial_media import prepare_editor_image, store_editor_image
+        png = BytesIO()
+        Image.new("RGB", (2, 2), "red").save(png, format="PNG")
+        with Session(self.engine) as db, db.begin():
+            asset = store_editor_image(db, prepare_editor_image(png.getvalue(), "image/png", "fixture.png"))
+        self.assets.append(UUID(asset["id"]))
+        payload = self.payload(content=f'<img data-logos-editor-image="{asset["id"]}" alt="Синтетическое изображение">')
+        _, created = self.call("POST", "/drafts", 201, payload)
+        before = self.status_snapshot()
+        self.assertEqual(self.status(payload, 200), created)
+        self.assertEqual(self.status_snapshot(), before)
+        # A current author still owns the draft and can create text; it cannot
+        # re-authorize a first-save packet containing private illustrations.
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE editor_grants SET editor_role='author' WHERE user_uid=:uid"),
+                         {"uid": self.users["owner"]})
+        before = self.status_snapshot()
+        self.status(payload, 403)
+        self.assertEqual(self.status_snapshot(), before)
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE editor_sessions SET revoked_at=now() WHERE user_uid=:uid"),
+                         {"uid": self.users["owner"]})
+        before = self.status_snapshot()
+        self.status(payload, 401)
+        self.status(self.payload(), 401)
+        self.assertEqual(self.status_snapshot(), before)

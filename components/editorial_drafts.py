@@ -81,6 +81,10 @@ class DraftImageInvalid(ValueError):
     """Изображение не прошло проверку редакционного каталога."""
 
 
+class DraftCreationAbsent(Exception):
+    """The supplied creation UUID is not present at the authoritative read."""
+
+
 class DraftCreationConflict(Exception):
     """The supplied creation identity or request cannot be confirmed."""
 
@@ -372,6 +376,16 @@ def _creation_uid(value):
     return uid
 
 
+def _initial_request_hash(uid, slug, title, content, category_id, metadata):
+    # The digest identifies the request, not the normalized registry snapshot.
+    # Keep the canonical representation identical for creation and verification.
+    request = {"uid": uid, "slug": slug, "title": title, "content": content, "category_id": category_id}
+    if metadata is not _KEEP_METADATA:
+        request["metadata"] = metadata
+    return sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
 def _initial_replay(session, uid, owner_uid, digest, slug, category_id):
     pub = _PUBLICATIONS.c
     row = session.execute(select(pub.owner_uid, pub.creation_request_hash, pub.slug,
@@ -402,15 +416,9 @@ def create_initial_draft(session: Session, *, uid: str, slug: str, title: str, c
     slug = _publication_slug(slug)
     normalized_title = _draft_title(title)
     content = _draft_content(content)
-    # The digest identifies the request, not the normalized registry snapshot.
-    # A registry may have changed between the lost response and its retry.
-    request = {"uid": uid, "slug": slug, "title": title, "content": content, "category_id": category_id}
-    if metadata is not _KEEP_METADATA:
-        if not isinstance(metadata, dict):
-            raise ValueError("Некорректные метаданные")
-        request["metadata"] = metadata
-    digest = sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
-                               separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    if metadata is not _KEEP_METADATA and not isinstance(metadata, dict):
+        raise ValueError("Некорректные метаданные")
+    digest = _initial_request_hash(uid, slug, title, content, category_id, metadata)
     replay = _initial_replay(session, identity, owner_uid, digest, slug, category_id)
     if replay is not None:
         return replay, False
@@ -435,6 +443,26 @@ def create_initial_draft(session: Session, *, uid: str, slug: str, title: str, c
                         title=normalized_title, content=content, metadata=snapshot,
                         _force_initial_version=True)
     return result, True
+
+
+def verify_initial_draft(session: Session, *, publication_id: str, uid: str, owner_uid: UUID,
+                         slug, title, content, category_id=None, metadata=_KEEP_METADATA) -> Draft:
+    """Read the original first-save result or establish absence; never write.
+
+    The frozen packet may be invalid for creation today (for example a registry
+    entry was removed, or the original save returned a validation error).
+    Verification hashes the original JSON and its canonical UUID without
+    revalidating mutable business references or creating a draft. The same row
+    lock used for replay prevents an existing result from changing during read.
+    """
+    identity = _creation_uid(uid)
+    if _creation_uid(publication_id) != identity or not isinstance(owner_uid, UUID):
+        raise ValueError("Некорректный идентификатор создания")
+    digest = _initial_request_hash(uid, slug, title, content, category_id, metadata)
+    replay = _initial_replay(session, identity, owner_uid, digest, slug, category_id)
+    if replay is None:
+        raise DraftCreationAbsent
+    return replay
 
 
 def save_draft(

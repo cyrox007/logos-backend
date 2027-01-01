@@ -1250,3 +1250,197 @@ class EditorHTTPContract(TestCase):
         self.assertNotIn(editor.value, log)
         self.assertNotIn(credentials["password"], log)
         self.assertNotIn(browser_cookie.value, log)
+
+
+@skipUnless(_DSN and os.getenv("LOGOS_EDITOR_TEST_HTTPS"), "Требуется запущенный HTTPS-стенд")
+class InitialDraftHTTPContract(TestCase):
+    """The real editor API must atomically save the first content and replay safely."""
+
+    def setUp(self):
+        import ssl
+        from urllib.parse import urlsplit
+        self.origin = os.environ["LOGOS_EDITOR_TEST_HTTPS"]
+        target = make_url(_DSN)
+        self.assertEqual((target.host, urlsplit(self.origin).hostname, urlsplit(self.origin).scheme),
+                         ("127.0.0.1", "127.0.0.1", "https"))
+        self.assertTrue(target.database.endswith("_test"))
+        self.context = ssl.create_default_context(cafile=os.environ["LOGOS_EDITOR_TEST_CERT"])
+        self.engine = create_engine(target, connect_args={"options": "-c statement_timeout=5000"})
+        self.addCleanup(self.engine.dispose)
+        self.users, self.tokens, self.authors = {}, {}, []
+        self.category = uuid4()
+        self.addCleanup(self._cleanup)
+        with Session(self.engine) as db, db.begin():
+            db.execute(text("INSERT INTO categories(id,slug,title) VALUES(:id,:slug,'Рубрика первого сохранения')"),
+                       {"id": self.category, "slug": f"initial-{self.category}"})
+            for name, role in [("owner", "editor"), ("other", "editor"), ("author", "author"), ("corrector", "corrector")]:
+                uid = uuid4()
+                self.users[name] = uid
+                db.execute(text("""INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,
+                    holy_orders,role,user_image,status,register_date,is_deleted)
+                    VALUES(:id,:unique,:email,'fixture-only','Тест','Редактор','Тест',false,false,
+                    999,'fixture','offline',now(),false)"""), {"id": uid, "unique": str(uid), "email": f"{uid}@example.test"})
+                db.execute(text("INSERT INTO editor_grants(user_uid,editor_role) VALUES(:id,:role)"), {"id": uid, "role": role})
+                self.tokens[name] = issue_after_verified_login(db, uid)
+
+    def _cleanup(self):
+        with self.engine.begin() as conn:
+            if self.users:
+                conn.execute(text("DELETE FROM publications WHERE owner_uid=ANY(:ids)"), {"ids": list(self.users.values())})
+            if self.authors:
+                conn.execute(text("DELETE FROM editorial_authors WHERE id=ANY(:ids)"), {"ids": self.authors})
+            conn.execute(text("DELETE FROM categories WHERE id=:id"), {"id": self.category})
+            if self.users:
+                conn.execute(text("DELETE FROM users WHERE uid=ANY(:ids)"), {"ids": list(self.users.values())})
+
+    def call(self, method, path, status, payload=None, *, actor="owner", origin=None):
+        import json
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        headers = {"Origin": self.origin if origin is None else origin, "Sec-Fetch-Site": "same-origin"}
+        if actor is not None:
+            headers["Cookie"] = "__Secure-logos-editor=" + self.tokens[actor]
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload, ensure_ascii=False).encode()
+        try:
+            response = urlopen(Request(self.origin + "/api/editor" + path, method=method, headers=headers, data=data),
+                               context=self.context, timeout=8)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            body = response.read()
+            self.assertIn(response.status, status if isinstance(status, tuple) else (status,), body[:300])
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertNotIn(b"creation_request_hash", body)
+            result = json.loads(body) if body else None
+            return response.status, result
+
+    def payload(self, **fields):
+        uid = uuid4()
+        return {"uid": str(uid), "slug": f"initial-{uid}", "title": "  Первый материал  ",
+                "content": "<p>Полный текст первого сохранения.</p>", **fields}
+
+    def rows(self):
+        with self.engine.connect() as conn:
+            return conn.execute(text("""SELECT p.id,p.slug,p.owner_uid,p.draft_version,p.creation_request_hash,
+                count(r.version) AS revisions FROM publications p LEFT JOIN publication_draft_revisions r
+                ON p.id=r.publication_id WHERE p.owner_uid=ANY(:ids) GROUP BY p.id ORDER BY p.id"""),
+                                {"ids": list(self.users.values())}).all()
+
+    def conflict(self, payload, *, actor="owner"):
+        _, result = self.call("POST", "/drafts", 409, payload, actor=actor)
+        self.assertEqual(result, {"detail": "Не удалось подтвердить создание черновика. Проверьте адрес и состояние сохранения.",
+                                  "code": "draft_creation_conflict"})
+
+    def test_complete_first_save_and_immutable_replay(self):
+        fields = {"name": "Исходный автор", "biography": "Проверенная биография"}
+        _, author = self.call("POST", "/registry/authors", 201, fields)
+        self.authors.append(UUID(author["id"]))
+        meta = {"author_ids": [author["id"]], "source_ids": [], "abstract": "Аннотация", "keywords": ["История"]}
+        payload = self.payload(category_id=str(self.category), content="<p>" + "Текст " * 1500 + "</p>", metadata=meta)
+        _, created = self.call("POST", "/drafts", 201, payload)
+        self.assertEqual(created, {"publication_id": payload["uid"], "version": 1, "title": "Первый материал",
+                                  "content": payload["content"], "published_version": None, "state_version": 0,
+                                  "status": "draft", "category_id": str(self.category),
+                                  "metadata": {"authors": [{key: value for key, value in author.items() if key != "version"}], "abstract": "Аннотация", "keywords": ["История"],
+                                               "bibliography": []}, "cover_asset_id": None})
+        draft = f"/drafts/{payload['uid']}"
+        _, saved = self.call("GET", draft, 200)
+        self.assertEqual({**saved, "cover_asset_id": saved.get("cover_asset_id")}, created)
+        _, history = self.call("GET", draft + "/revisions", 200)
+        self.assertEqual([row["version"] for row in history["items"]], [1])
+        _, revision = self.call("GET", draft + "/revisions/1", 200)
+        self.assertEqual((revision["content"], revision["metadata"]), (payload["content"], created["metadata"]))
+        row, = self.rows()
+        self.assertEqual((row.id, row.owner_uid, row.draft_version, row.revisions),
+                         (UUID(payload["uid"]), self.users["owner"], 1, 1))
+        self.assertRegex(row.creation_request_hash, r"^[0-9a-f]{64}$")
+        # Registry changes cannot alter the snapshot or break a lost-201 retry.
+        self.call("PUT", f"/registry/authors/{author['id']}", 200,
+                  {**fields, "name": "Новый автор", "expected_version": 1})
+        _, repeated = self.call("POST", "/drafts", 200, dict(reversed(list(payload.items()))))
+        self.assertEqual(repeated, created)
+        self.assertEqual(self.rows(), [row])
+        self.conflict(payload, actor="other")
+        self.conflict({**payload, "content": "Иной текст"})
+        self.conflict({**payload, "uid": str(uuid4())})
+        self.conflict({**payload, "slug": "another-address"})
+        self.assertEqual(self.rows(), [row])
+        _, changed = self.call("PUT", draft, 200,
+                               {"expected_version": 1, "title": "Обновлено", "content": "<p>Новая редакция</p>"})
+        self.assertEqual(changed["version"], 2)
+        self.conflict(payload)
+        self.assertEqual(self.call("GET", draft, 200)[1], changed)
+        row, = self.rows()
+        self.assertEqual((row.draft_version, row.revisions), (2, 2))
+        state_payload = self.payload()
+        self.call("POST", "/drafts", 201, state_payload)
+        state_path = f"/drafts/{state_payload['uid']}"
+        _, archived = self.call("POST", state_path + "/lifecycle", 200,
+                                {"operation": "archive", "expected_version": 1, "expected_state_version": 0})
+        self.assertEqual((archived["version"], archived["state_version"], archived["status"]), (1, 1, "archived"))
+        self.conflict(state_payload)
+        self.assertEqual(self.call("GET", state_path, 200)[1]["status"], "archived")
+
+    def test_invalid_or_denied_creation_leaves_no_rows_and_legacy_unchanged(self):
+        payload = self.payload()
+        for invalid in [dict(payload, uid="invalid"), {k: v for k, v in payload.items() if k != "content"},
+                        {k: v for k, v in payload.items() if k != "uid"}, dict(payload, category_id=str(uuid4())),
+                        dict(payload, content="x" * (512 * 1024 + 1)), dict(payload, content="\0"),
+                        dict(payload, metadata=None), dict(payload, metadata={"not_valid": True}),
+                        dict(payload, metadata={"author_ids": [str(uuid4())], "source_ids": [], "abstract": "", "keywords": []}),
+                        dict(payload, owner_uid=str(self.users["other"]))]:
+            with self.subTest(fields=sorted(invalid.keys())):
+                self.call("POST", "/drafts", 422, invalid)
+                self.assertEqual(self.rows(), [])
+        self.call("POST", "/drafts", 401, payload, actor=None)
+        self.call("POST", "/drafts", 403, payload, origin="https://invalid.test")
+        self.call("POST", "/drafts", 403, payload, actor="corrector")
+        self.call("POST", "/drafts", 403, {**payload, "content": f'<img data-logos-editor-image="{uuid4()}" alt="Закрытое изображение">'}, actor="author")
+        self.call("POST", "/drafts", 403, {**payload, "metadata": {"author_ids": [], "source_ids": [], "abstract": "", "keywords": [],
+                    "reading_context": {"attachments": [{"asset_id": str(uuid4()), "description": "Закрытый файл"}]}}}, actor="author")
+        self.assertEqual(self.rows(), [])
+        self.call("POST", "/drafts", 413, {"slug": "oversized-legacy", "title": "x" * 5000})
+        old_payload = {"slug": payload["slug"], "title": "Старый режим"}
+        _, legacy = self.call("POST", "/drafts", 201, old_payload)
+        self.assertEqual(legacy, {"publication_id": legacy["publication_id"], "version": 0})
+        old_row, = self.rows()
+        self.assertEqual((old_row.creation_request_hash, old_row.draft_version, old_row.revisions), (None, 0, 0))
+        self.conflict({**old_payload, "uid": legacy["publication_id"], "content": ""})
+        self.assertEqual(self.rows(), [old_row])
+        # Explicit first Save of an empty new draft still creates a single revision.
+        empty = self.payload(content="")
+        _, saved = self.call("POST", "/drafts", 201, empty, actor="author")
+        self.assertEqual((saved["version"], saved["content"]), (1, ""))
+        self.assertEqual(self.call("POST", "/drafts", 200, empty, actor="author")[1], saved)
+
+    def test_concurrent_duplicate_and_foreign_uid_are_atomic(self):
+        payload = self.payload()
+        barrier = Barrier(2)
+        def request(actor, value):
+            barrier.wait(timeout=5)
+            return self.call("POST", "/drafts", (200, 201, 409), value, actor=actor)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = [executor.submit(request, "owner", payload) for _ in range(2)]
+            results = [r.result(timeout=12) for r in replies]
+        self.assertEqual(sorted(status for status, _ in results), [200, 201])
+        self.assertEqual(results[0][1], results[1][1])
+        row, = self.rows()
+        self.assertEqual((row.id, row.owner_uid, row.draft_version, row.revisions),
+                         (UUID(payload["uid"]), self.users["owner"], 1, 1))
+        # Separate grants race on the same unique slug/UUID; neither may access
+        # the other's result as an idempotent retry.
+        payload2 = self.payload()
+        barrier = Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = [executor.submit(request, actor, payload2) for actor in ("owner", "other")]
+            results = [r.result(timeout=12) for r in replies]
+        self.assertEqual(sorted(status for status, _ in results), [201, 409])
+        failure, = [body for status, body in results if status == 409]
+        self.assertEqual(failure["code"], "draft_creation_conflict")
+        self.assertEqual(set(failure), {"detail", "code"})
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all((r.draft_version, r.revisions) == (1, 1) for r in rows))

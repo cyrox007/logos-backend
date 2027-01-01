@@ -524,7 +524,23 @@ class PublicPageHost:
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
     def robots(self,request):
-        response=Response('User-agent: *\nDisallow: /editor\nDisallow: /api/\nSitemap: '+self.origin+'/sitemap.xml\n',media_type='text/plain',headers={'Cache-Control':'no-cache'})
+        # Robots guidance, not access control. Only the existing public
+        # image snapshots are discoverable; their UUID/visibility gates stay
+        # in the media handlers. Google/Yandex support '*' and '$', not UUID
+        # regexes, so use a UUID-like shape. Wildcards may match suffixes;
+        # the actual router and media handler remain authoritative.
+        uid = '*-*-*-*-*'
+        public = '/api/public/v1/sites/logos'
+        rules = (
+            'User-agent: *',
+            'Disallow: /editor',
+            'Disallow: /api/',
+            f'Allow: {public}/publications/{uid}/images/{uid}$',
+            f'Allow: {public}/categories/{uid}/cover/{uid}$',
+            f'Allow: {public}/logo/{uid}$',
+            'Sitemap: '+self.origin+'/sitemap.xml',
+        )
+        response=Response('\n'.join(rules)+'\n',media_type='text/plain',headers={'Cache-Control':'no-cache'})
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
 

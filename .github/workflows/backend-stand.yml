@@ -52,7 +52,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-dejavu-extra poppler-utils
       - name: Verify the public HTTP contract
-        run: python -m unittest discover -s tools -p 'test_logos_contract_fixture.py' -v
+        run: |
+          python -m unittest discover -s tools -p 'test_logos_contract_fixture.py' -v
+          python -m unittest discover -s tools -p 'test_editor_entry_path.py' -v
       - name: Apply migrations and verify editor over local HTTPS
         shell: bash
         env:
@@ -147,6 +149,30 @@ jobs:
           python -m unittest discover -s tools -p 'test_public_pages_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_publication_pdf_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_archive_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+
+          # Verify the same hosted routes and API with a non-default entry, then with editorial hosting off.
+          kill "$server"
+          wait "$server" || true
+          server=""
+          export LOGOS_EDITOR_PATH=/workspace-fixture
+          LOGOS_FRONTEND_DIST="$work/frontend-fixture" LOGOS_FRONTEND_EDITOR=1 \
+            python -m uvicorn app:app --no-proxy-headers --host "$SERVER_ADDR" --port "$SERVER_PORT" \
+              --ssl-certfile "$LOGOS_EDITOR_TEST_CERT" --ssl-keyfile "$work/key.pem" >"$LOGOS_EDITOR_TEST_LOG" 2>&1 &
+          server=$!
+          curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
+            --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
+          LOGOS_FRONTEND_EDITOR=1 python -m unittest discover -s tools -p 'test_editor_entry_path_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          kill "$server"
+          wait "$server" || true
+          server=""
+          LOGOS_FRONTEND_DIST="$work/frontend-fixture" LOGOS_FRONTEND_EDITOR=0 LOGOS_EDITOR_ORIGIN='' \
+            python -m uvicorn app:app --no-proxy-headers --host "$SERVER_ADDR" --port "$SERVER_PORT" \
+              --ssl-certfile "$LOGOS_EDITOR_TEST_CERT" --ssl-keyfile "$work/key.pem" >"$LOGOS_EDITOR_TEST_LOG" 2>&1 &
+          server=$!
+          curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
+            --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
+          LOGOS_FRONTEND_EDITOR=0 python -m unittest discover -s tools -p 'test_editor_entry_path_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          unset LOGOS_EDITOR_PATH
 
           # The suite supports optional integration tests; CI must not silently skip them.
           if grep -Eq ' \.\.\. skipped |\(skipped=' "$work/results.txt"; then

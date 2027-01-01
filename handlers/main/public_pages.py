@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 
 from components.editorial_drafts import CATEGORY
+from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
 from handlers.main import handlers as api
 from settings import config
 
@@ -210,7 +211,7 @@ def _article(article, origin):
 
 
 class PublicPageHost:
-    def __init__(self, dist, editor_enabled=False):
+    def __init__(self, dist, editor_enabled=False, editor_path=DEFAULT_EDITOR_ENTRY):
         path=Path(dist)
         if not path.is_absolute():
             raise ValueError('LOGOS_FRONTEND_DIST must be an absolute release directory')
@@ -221,12 +222,17 @@ class PublicPageHost:
         self.template = _NOSCRIPT.sub('', _HEAD_DESCRIPTION.sub('', _HEAD_TITLE.sub('', self.template)))
         self.origin = site_origin()
         self.editor_enabled = editor_enabled
+        self.editor_path = validate_editor_entry(editor_path)
 
-    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False):
+    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False, editor_entry=False):
         noindex = noindex or status != 200
         head = '<title>'+escape(title)+'</title>'+_meta('description', description)+_meta('logos-canonical-origin',self.origin)
         if noindex:
             head += _meta('robots','noindex, nofollow')
+        # The editor bundle can safely reject old/unknown paths even on its own HTML 404.
+        # The configured entry is exposed only in the actual editor shell, never public pages.
+        if self.editor_enabled:
+            head += _meta('logos-editor-entry-path', self.editor_path if editor_entry else '')
         if path is not None and status==200:
             url = self.origin + path
             head += '<link rel="canonical" href="'+escape(url,quote=True)+'">'
@@ -507,8 +513,8 @@ class PublicPageHost:
         return response if request.method=='GET' else Response(status_code=200,headers=dict(response.headers))
 
 
-def install_public_pages(app, dist, editor_enabled=False):
-    host=PublicPageHost(dist,editor_enabled)
+def install_public_pages(app, dist, editor_enabled=False, editor_path=DEFAULT_EDITOR_ENTRY):
+    host=PublicPageHost(dist,editor_enabled,editor_path)
     for name in ('js','css','img','fonts','assets'):
         folder=host.dist/name
         if folder.is_dir():
@@ -525,7 +531,7 @@ def install_public_pages(app, dist, editor_enabled=False):
     def old_category(request:Request,slug:str): return host.collection(request,slug,legacy=True)
     def old_publication(request:Request,category:str,slug:str): return host.publication(request,category,slug,legacy=True)
     def editor(request:Request):
-        return host.render(request,title='Редакция | Logos',body='',noindex=True) if host.editor_enabled else host.error(request,404)
+        return host.render(request,title='Редакция | Logos',body='',noindex=True,editor_entry=True) if host.editor_enabled else host.error(request,404)
     def editor_draft(request:Request,uid:str): return editor(request)
     def info(request:Request,slug:str): return host.info(request,slug)
     def dictionary(request:Request): return host.dictionary(request)
@@ -536,8 +542,11 @@ def install_public_pages(app, dist, editor_enabled=False):
     def sitemap(request:Request): return host.sitemap(request)
     def robots(request:Request): return host.robots(request)
     paths={'/':home,'/catalog':catalog,'/materials':materials,'/catalog/{slug}':category,'/catalog/{category}/{slug}':publication,'/authors/{uid}':author,
-        '/lecture':old_catalog,'/lecture/{slug}':old_category,'/lecture/{category}/{slug}':old_publication,'/editor':editor,'/editor/categories':editor,'/editor/drafts/{uid}':editor_draft,
-        '/editor/settings':editor,'/editor/collections':editor,'/projects/{slug}':project,'/works/{identifier}':work,'/sources/{identifier}':source,'/sources':sources,'/info/{slug}':info,'/dictionary':dictionary,'/sitemap.xml':sitemap,'/robots.txt':robots}
+        '/lecture':old_catalog,'/lecture/{slug}':old_category,'/lecture/{category}/{slug}':old_publication,
+        '/projects/{slug}':project,'/works/{identifier}':work,'/sources/{identifier}':source,'/sources':sources,'/info/{slug}':info,'/dictionary':dictionary,'/sitemap.xml':sitemap,'/robots.txt':robots}
+    if editor_enabled:
+        paths.update({host.editor_path:editor, host.editor_path+'/categories':editor, host.editor_path+'/drafts/{uid}':editor_draft,
+                      host.editor_path+'/settings':editor, host.editor_path+'/collections':editor})
     for path,endpoint in paths.items():
         app.add_api_route(path,endpoint,methods=['GET','HEAD'],include_in_schema=False)
         if path not in ('/','/sitemap.xml','/robots.txt'):

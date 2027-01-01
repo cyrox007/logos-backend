@@ -88,6 +88,12 @@ def _link(path, label):
     return f'<a href="{escape(path, quote=True)}">{escape(str(label))}</a>'
 
 
+def _main_navigation(settings):
+    from components.site_settings import resolved_menu
+    return '<nav aria-label="Основная навигация">' + ' | '.join(
+        _link(row['path'], row['label']) for row in resolved_menu(settings.get('menu'))) + '</nav>'
+
+
 def _header(content):
     return '<main class="container"><nav class="breadcrumbs" aria-label="Навигация">' + ' | '.join((_link('/', 'Главная'), _link('/catalog','Каталог знаний'),_link('/materials','Все материалы'))) + '</nav>' + content + '</main>'
 
@@ -224,7 +230,7 @@ class PublicPageHost:
         self.editor_enabled = editor_enabled
         self.editor_path = validate_editor_entry(editor_path)
 
-    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False, editor_entry=False):
+    def render(self, request, *, title, body, description='', path=None, kind='website', structured=None, cover=None, cover_alt=None, status=200, noindex=False, editor_entry=False, navigation_settings=None):
         noindex = noindex or status != 200
         head = '<title>'+escape(title)+'</title>'+_meta('description', description)+_meta('logos-canonical-origin',self.origin)
         if noindex:
@@ -244,6 +250,13 @@ class PublicPageHost:
                     head += _meta('og:image:alt',cover_alt,'property')
             if structured:
                 head += _json_script({'@context':'https://schema.org',**structured,'url':url})
+        # Only successful public documents receive the same menu as SiteHeader.
+        # Vue replaces this pre-render inside #app rather than adding a second nav.
+        if path is not None and status==200 and not editor_entry:
+            if navigation_settings is None:
+                settings_status, settings_result = _call(api.get_public_settings)
+                navigation_settings = settings_result['settings'] if settings_status==200 else {}
+            body = _main_navigation(navigation_settings) + body
         html = re.sub(r'</head>',lambda _:head+'</head>',self.template,count=1,flags=re.I)
         html = _MOUNT.sub(lambda _:'<div id="app">'+body+'</div>',html,count=1)
         headers={'Cache-Control':'no-store' if noindex else 'no-cache','X-Content-Type-Options':'nosniff'}
@@ -283,7 +296,7 @@ class PublicPageHost:
         entrances='<form action="/materials" method="get"><label>Поиск по архиву <input name="q" maxlength="160"></label><button>Найти</button></form><p>'+_link('/materials?origin=author','Авторские работы')+' · '+_link('/materials?origin=archive','Архивные материалы')+' · '+_link('/dictionary','Словарь')+' · '+_link('/sources','Источники')+'</p>'
         if projects:
             entrances+='<h2>Спецпроекты и пособия</h2><ul>'+''.join('<li>'+_link('/projects/'+segment(row['slug']),row['title'])+'</li>' for row in projects)+'</ul>'
-        return self.render(request,title=title,description=description,path=path,body=_header(brand+'<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p>'+entrances+'<h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description})
+        return self.render(request,title=title,description=description,path=path,body=_header(brand+'<h1>'+escape(title)+'</h1><p>'+escape(settings.get('home_description',description))+'</p>'+entrances+'<h2>Рубрики</h2>'+_categories(payload['categories'])+'<h2>'+section+'</h2>'+_cards(cards)),structured={'@type':'WebSite','name':settings.get('site_name','Logos'),'description':description},navigation_settings=settings)
 
     def project(self,request,slug):
         status,payload=_call(api.get_public_collection,slug)

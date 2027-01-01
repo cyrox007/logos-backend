@@ -16,6 +16,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from components.auth.editor_permissions import require_editor_permission, EditorPermissionDenied
+from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
 from components.auth import editor_admin
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
@@ -110,11 +111,11 @@ def _qr_operation(func, *args):
         return func(db, *args)
 
 
-def _new_qr(origin, old_browser):
+def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY):
     with Database.connect_database(editor=True) as db, db.begin():
         request_id, secret = start_qr_login(db, old_browser)
     # Фрагмент не попадает в HTTP-запросы. Секрет браузера в QR не передаётся.
-    url = f"{origin}/editor#qr={request_id}"
+    url = f"{origin}{editor_path}#qr={request_id}"
     qr = qrcode.QRCode(box_size=8, border=4, image_factory=SvgPathFillImage)
     qr.add_data(url)
     svg = qr.make_image().to_string()
@@ -316,7 +317,8 @@ def _history(token, publication_id, *, before=None, version=None):
         return result
 
 
-def build_router(origin):
+def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY):
+    editor_path = validate_editor_entry(editor_path)
     parts = _origin_parts(origin)
     if parts is None:
         return None
@@ -377,7 +379,7 @@ def build_router(origin):
         if delay is not None:
             return _error(429, "Слишком много запросов", **{"Retry-After": str(delay)})
         try:
-            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE))
+            payload, secret = await run_in_threadpool(_new_qr, origin, request.cookies.get(_QR_COOKIE), editor_path)
         except SQLAlchemyError:
             return _error(503, "Вход редактора временно недоступен")
         response = JSONResponse(payload, status_code=201, headers=_PRIVATE_HEADERS)

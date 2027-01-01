@@ -36,6 +36,6 @@ def install(app: FastAPI):
         endpoint=handlers.post_logout
     )
     app.include_router(router)
-    editor = build_router(config.EDITOR_ORIGIN)
+    editor = build_router(config.EDITOR_ORIGIN, config.EDITOR_PATH)
     if editor is not None:
         app.include_router(editor)

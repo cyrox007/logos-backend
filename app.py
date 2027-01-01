@@ -34,7 +34,7 @@ def create_app() -> FastAPI:
     auth_router.install(app)
     if frontend_dist:
         from handlers.main.public_pages import install_public_pages
-        install_public_pages(app, frontend_dist, editor_enabled=(os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)))
+        install_public_pages(app, frontend_dist, editor_enabled=(os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)), editor_path=config.EDITOR_PATH)
     """ profile_router.install(app)
     event_router.install(app) """
     return app

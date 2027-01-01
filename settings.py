@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from components.editor_entry import validate_editor_entry
 #from redis import Redis
 
 load_dotenv()
@@ -13,6 +14,7 @@ class Config:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
     STATICS_FILEPATH: str = os.environ.get("STATICS_DIRNAME")
     STATICS_URLPATH: str = '/' + str(STATICS_FILEPATH)
+    EDITOR_PATH: str = validate_editor_entry(os.environ.get('LOGOS_EDITOR_PATH'), static_url=STATICS_URLPATH)
 
     DB_HOST: str = os.environ.get('DB_HOST')
     DB_PORT: int = os.environ.get('DB_PORT')

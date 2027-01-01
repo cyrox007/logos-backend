@@ -65,6 +65,33 @@ class CitationReadingContract(TestCase):
         expected = article.replace('id="', 'id="logos-section-').replace('href="#', 'href="#logos-section-')
         self.assertEqual(render_reading_html(article), expected)
 
+    def test_explicit_citations_preserve_multiple_passive_https_links(self):
+        raw = ('<p id="call-one">Тезис <sup><a href="#note-one">1</a></sup></p>'
+               '<ol><li id="note-one"><a data-logos-citation="true" href="https://example.test/a?x=1&amp;y=2" onclick="bad()">Первая</a>'
+               '<a href="https://example.test/b" data-logos-citation="true" target="evil">Вторая</a>'
+               '<a href="#call-one">Назад</a></li></ol>')
+        expected = ('<p id="logos-section-call-one">Тезис <sup><a href="#logos-section-note-one">1</a></sup></p>'
+                    '<ol><li id="logos-section-note-one"><a href="https://example.test/a?x=1&amp;y=2" data-logos-citation="true" rel="noopener noreferrer">Первая</a>'
+                    '<a href="https://example.test/b" data-logos-citation="true" rel="noopener noreferrer">Вторая</a>'
+                    '<a href="#logos-section-call-one">Назад</a></li></ol>')
+        self.assertEqual(render_reading_html(raw), expected)
+        self.assertEqual(render_draft_html(None,raw), expected)
+
+    def test_citations_do_not_broaden_ordinary_link_or_embed_policy(self):
+        from html import escape
+        for url in ('http://example.test/', '//example.test/', 'javascript:alert(1)', 'data:text/html,bad',
+                    'https://user:pass@example.test/', 'https://example.test:wrong/', 'https://example.test/a%0d%0a',
+                    'https://exa%6dple.test/', 'https://example.test/a\\b', 'https://example.test/a\x7f',
+                    'https://example.test/\u200bghost', 'https://example.test/a b', 'https://', 'https://example.test/'+('a'*2048)):
+            with self.subTest(url=url[:64]):
+                self.assertEqual(render_reading_html('<p><a data-logos-citation="true" href="'+escape(url,quote=True)+'">Текст</a></p>'), '<p>Текст</p>')
+        for attrs in ('', ' data-logos-citation="false"', ' data-logos-citation="true" data-logos-citation="true"',
+                      ' data-logos-citation="true" href="https://other.invalid"'):
+            self.assertEqual(render_reading_html('<a href="https://example.test/"'+attrs+'>Текст</a>'), 'Текст')
+        self.assertEqual(render_reading_html('<iframe data-logos-citation="true" src="https://example.test">Не показывать</iframe>'), '')
+        self.assertEqual(render_reading_html('<img data-logos-citation="true" src="https://example.test/image.png" alt="image">'), '')
+        self.assertEqual(render_reading_html('<a data-logos-citation="true" href="#anchor">Внутренняя</a>'), '<a href="#logos-section-anchor">Внутренняя</a>')
+
     def test_only_unique_valid_ids_on_allowed_targets_are_preserved(self):
         article = (
             '<h2 id="unique">Заголовок</h2><p id="unique">Дубль заголовка</p>'

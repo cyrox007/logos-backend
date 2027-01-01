@@ -12,7 +12,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, Integer, String, Uuid, and_, case, column, func, insert, or_, select, table, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
-from components.editorial_metadata import snapshot_metadata
+from components.editorial_metadata import snapshot_metadata, safe_url
+from unicodedata import category as unicode_category
+from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
@@ -721,6 +723,21 @@ class _ReadingHtml(HTMLParser):
             return None
         return value
 
+    @staticmethod
+    def _citation_href(value):
+        # Explicit source citations are passive links, never fetched or embedded.
+        # Keep the existing stricter default for unmarked article links.
+        if (not value or not value.startswith("https://") or len(value) > 2048
+                or any(c.isspace() or unicode_category(c) in {"Cc", "Cf"} for c in value)):
+            return None
+        try:
+            parsed = urlsplit(value)
+            if "%" in parsed.netloc or re.search(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", value, re.I):
+                return None
+            return safe_url(value) or None
+        except ValueError:
+            return None
+
     def _editor_image(self, attrs):
         ids = [value for key, value in attrs if key == _EDITOR_IMAGE_ATTRIBUTE]
         if not ids:
@@ -750,12 +767,18 @@ class _ReadingHtml(HTMLParser):
         elif not self.suppressed and tag == "img" and self.collect_images:
             self._editor_image(attrs)
         elif not self.suppressed and tag == "a":
-            href = self._reading_href(self._single_attribute(attrs, "href"))
+            value = self._single_attribute(attrs, "href")
+            href = self._reading_href(value)
+            citation = False
+            if href is None and self._single_attribute(attrs, "data-logos-citation") == "true":
+                href = self._citation_href(value)
+                citation = href is not None
             open_link = href is not None and not self.link_open
             self.links.append(open_link)
             if open_link:
                 self.link_open = True
-                self.parts.append(f'<a href="{escape(href, quote=True)}">')
+                marker = ' data-logos-citation="true" rel="noopener noreferrer"' if citation else ''
+                self.parts.append(f'<a href="{escape(href, quote=True)}"{marker}>')
         elif not self.suppressed and (tag in self.tags or tag == "br"):
             if tag in {"h2", "h3", "h4", "h5", "h6", "p"}:
                 self._start_anchor_target(tag, attrs)

@@ -1,0 +1,9 @@
+# Logos L07 — exact approved release
+
+Backend: ac1de0b717788e87a3e9a0e7557f3e113a6f52f7 tree 873d550f3e69eb524af3c867c29e29229431548e; approved #42 head 94e5c79c50c3608591890f9623ad6041b9d02adb, CI 53179765712 success, identical tree.
+Frontend: d99aaae08a88eb1a89dea081ec421080c6d078e3 tree 8f9afd2e785c6acb4834f86e3d00e6d4dee899ae; accepted #39/#40, exact push CI 53182851690 hard success guard.
+Starting from installed L06, backend working directory is L05 and frontend dist L06. Preserve both symlinks, existing venv and static media. Change only two systemd release/dist paths with exact inverse; existing Nginx/env and dynamic editor routing untouched. Do not initialize the editor, alter settings, or publish anything.
+
+Build both modes in cloud, Node20, 88/88 unit tests, exact same-origin configuration. Production only fetch pinned Git objects, validate, stage frontend bytes retaining old immutable assets, and forward migration 0021→0022. Fresh consistent protected DB/static/config backup while Logos-only services stopped, verified SHA256, PostgreSQL14 pg_restore rehearsal to uniquely named local scratch DB, actual pre/post old-data fingerprints and new empty import tables/indexes/constraints before forward DDL. Rehearsal failure restarts previous services; after live migration failure never automatically downgrade or restore, preserve backup and logs. Existing backup timer remains active. Actual HTTPS checks include published Stone article, public SSR/API, editor private/no-store and anonymous authorization, new/old assets. No provider traffic. No live synthetic publication/import test.
+
+Local PG16 synthetic migration clone preserved existing publication/hash, session, dynamic path v3 and all checked tables; downgrade blocked with pending import. Local cloud does not have pg_dump/restore binaries; real PG14 restore is mandatory in operator script before production migration.

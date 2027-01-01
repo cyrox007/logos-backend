@@ -10,9 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from settings import config
 
 from components.auth.decorators import get_session
-from components.editorial_drafts import CATEGORY, CATEGORY_LIMIT, render_reading_html, _draft_image_ids
+from components.editorial_drafts import CATEGORY, render_reading_html, _draft_image_ids
 from components.editorial_media import PUBLIC_IMAGE, CATEGORY_COVER
-from components.editorial_categories import ALIASES
+from components.editorial_categories import ALIASES, public_category_rows
 from components.public_search import search_conditions, search_vector, search_query, search_text, RUSSIAN
 
 @get_session
@@ -57,9 +57,8 @@ def _category_payload(row, cover=None):
 
 
 def _load_categories(db):
-    rows = db.execute(select(CATEGORY).where(CATEGORY.c.is_visible.is_(True)).order_by(CATEGORY.c.sort_order, CATEGORY.c.slug)
-                      .limit(CATEGORY_LIMIT + 1)).mappings().all()
-    if len(rows) > CATEGORY_LIMIT:
+    rows = public_category_rows(db)
+    if rows is None:
         return None
     covers = _category_covers(db, [row["id"] for row in rows])
     return [_category_payload(row, covers.get(row["id"])) for row in rows]
@@ -394,8 +393,7 @@ def get_public_publication_image(request: Request, publication_id: UUID, image_i
                     media_type=row.mime_type,
                     headers={"Cache-Control": "no-store", "Content-Length": str(row.size_bytes),
                              "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
-                             "Cross-Origin-Resource-Policy": "same-origin",
-                             "X-Robots-Tag": "noindex, nofollow"})
+                             "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 def _category_covers(db, ids):
@@ -432,8 +430,7 @@ def get_public_category_cover(request: Request, category_id: UUID, image_id: UUI
         return _public_json(request, {"detail":"Image not found"},404)
     return Response(bytes(row.image_bytes) if request.method=="GET" else b"",media_type=row.mime_type,
         headers={"Cache-Control":"no-store","Content-Length":str(row.size_bytes),"Content-Disposition":"inline",
-                 "X-Content-Type-Options":"nosniff","Cross-Origin-Resource-Policy":"same-origin",
-                 "X-Robots-Tag":"noindex, nofollow"})
+                 "X-Content-Type-Options":"nosniff","Cross-Origin-Resource-Policy":"same-origin"})
 
 
 def get_public_collections(request: Request) -> Response:

@@ -1,6 +1,7 @@
 """One authoritative settings record and existing page/block store."""
 import re
 from uuid import uuid4
+from urllib.parse import quote
 from sqlalchemy import table, column, select, update, insert, delete, func, Uuid, Integer, LargeBinary
 from sqlalchemy.dialects.postgresql import JSONB
 from components.editorial_metadata import plain, parse_id
@@ -22,6 +23,11 @@ DEFAULTS = {
     'contact_email':'', 'home_latest_limit':6, 'editorial_review_required':False,
     'menu':None, 'footer_menu':None, 'home_featured_ids':[], 'metrica_counter_id':None,
 }
+# Match the existing client fallback; keep the stored None/explicit menu unchanged.
+DEFAULT_MENU = (
+    ('Главная', '/'), ('Каталог знаний', '/catalog'), ('Словарь', '/dictionary'),
+    ('Источники', '/sources'), ('О проекте', '/#principles'),
+)
 PUBLIC_KEYS = set(DEFAULTS)-{'editorial_review_required','home_featured_ids'}
 _SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 _METRICA_COUNTER = re.compile(r'[1-9][0-9]{0,9}')
@@ -35,6 +41,26 @@ def _metrica_counter(value):
 
 class SettingsConflict(ValueError):
     pass
+
+def resolved_menu(configured):
+    return [{'label': label, 'path': path} for label, path in DEFAULT_MENU] if configured is None else configured
+
+
+def _with_root_rubrics(db, configured):
+    from components.editorial_categories import public_category_rows
+    categories = public_category_rows(db)
+    if categories is None:
+        raise SettingsConflict('Рубрики недоступны')
+    rubrics = [{'label': row['title'], 'path': '/catalog/' + quote(row['slug'], safe='')}
+               for row in categories if row['parent_id'] is None]
+    # Category links are derived, never persisted. Drop stale/custom category paths
+    # (including aliases) rather than linking a hidden or moved rubric twice.
+    if configured is not None:
+        configured = [row for row in configured if not row['path'].startswith('/catalog/')]
+    if not rubrics:
+        return configured
+    return [*resolved_menu(configured), *rubrics]
+
 
 def read_settings(db, *, public=False):
     row = db.execute(select(SETTINGS).where(SETTINGS.c.id == 1)).mappings().one()
@@ -52,6 +78,7 @@ def read_settings(db, *, public=False):
         for key in ('menu','footer_menu'):
             if values[key] is not None:
                 values[key] = [row for row in values[key] if (not row['path'].startswith('/info/') or row['path'][6:] in visible) and (not row['path'].startswith('/projects/') or row['path'][10:] in projects)]
+        values['menu'] = _with_root_rubrics(db, values['menu'])
         from components.editorial_relationships import public_targets
         result={key: values[key] for key in PUBLIC_KEYS}
         result['featured_materials']=public_targets(db,values['home_featured_ids'])

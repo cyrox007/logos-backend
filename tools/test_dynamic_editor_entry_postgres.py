@@ -2,6 +2,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.cookies import SimpleCookie
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,20 @@ def free_port():
         return sock.getsockname()[1]
 
 
+class MainNavigation(HTMLParser):
+    def __init__(self,body):
+        super().__init__();self.in_nav=False;self.count=0;self.links=[];self.item=None;self.feed(body.decode())
+    def handle_starttag(self,tag,attrs):
+        attrs=dict(attrs)
+        if tag=='nav' and attrs.get('aria-label')=='Основная навигация':self.in_nav=True;self.count+=1
+        if self.in_nav and tag=='a':self.item={'path':attrs['href'],'label':''}
+    def handle_data(self,data):
+        if self.item is not None:self.item['label']+=data
+    def handle_endtag(self,tag):
+        if tag=='a' and self.item is not None:self.links.append(self.item);self.item=None
+        if tag=='nav' and self.in_nav:self.in_nav=False
+
+
 class DynamicEntryNginxPostgres(TestCase):
     def test_scoped_live_switch(self):
         dsn=make_url(os.environ['LOGOS_EDITOR_TEST_DSN'])
@@ -46,8 +61,12 @@ class DynamicEntryNginxPostgres(TestCase):
         origin=f'https://127.0.0.1:{tls_port}'
         old='/workspace-old-fixture'; paths=('/workspace-next-fixture','/workspace-race-fixture')
         admin,editor=uuid4(),uuid4(); password='stand-only-dynamic-passphrase'
+        rubric,child,hidden=uuid4(),uuid4(),uuid4()
+        slug='navigation-'+rubric.hex;child_slug='child-'+child.hex;hidden_slug='hidden-'+hidden.hex
         with Session(engine) as db,db.begin():
             self.assertEqual(db.scalar(text('SELECT version FROM editor_entry_settings WHERE id=1')),0)
+            for uid,category_slug,parent,visible in ((rubric,slug,None,True),(child,child_slug,rubric,True),(hidden,hidden_slug,None,False)):
+                db.execute(text("INSERT INTO categories(id,slug,title,parent_id,is_visible) VALUES(:id,:slug,'Рубрика Nginx стенда',:parent,:visible)"),{'id':uid,'slug':category_slug,'parent':parent,'visible':visible})
             for uid,role in ((admin,'admin'),(editor,'editor')):
                 db.execute(text("""INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,role,user_image,status,register_date,is_deleted)
                     VALUES(:id,:phone,:email,'fixture-only','Тест','','',false,false,999,'fixture','offline',now(),false)"""),{'id':uid,'phone':str(uid),'email':str(uid)+'@example.test'})
@@ -66,6 +85,7 @@ class DynamicEntryNginxPostgres(TestCase):
                 for qr_id in qr_ids:
                     conn.execute(text('DELETE FROM editor_qr_logins WHERE request_id=CAST(:id AS uuid)'),{'id':qr_id})
                 conn.execute(text('DELETE FROM users WHERE uid IN (:a,:e)'),{'a':admin,'e':editor})
+                for category_id in (child,rubric,hidden):conn.execute(text('DELETE FROM categories WHERE id=:id'),{'id':category_id})
                 # Dedicated synthetic test database; restore the initial fixture only.
                 conn.execute(text('UPDATE editor_entry_settings SET path=NULL,version=0 WHERE id=1'))
         self.addCleanup(cleanup)
@@ -132,6 +152,19 @@ http {{
                     time.sleep(.25)
                 self.fail('HTTPS startup failed: '+path)
             wait('/');wait(old)
+            def public_menu(private_paths):
+                _,response,_=call('/api/public/v1/sites/logos/settings',200)
+                menu=json.loads(response)['settings']['menu']
+                rubric_link={'label':'Рубрика Nginx стенда','path':'/catalog/'+slug}
+                self.assertIn(rubric_link,menu);self.assertEqual(menu.count(rubric_link),1)
+                self.assertNotIn('/catalog/'+child_slug,[r['path'] for r in menu]);self.assertNotIn('/catalog/'+hidden_slug,[r['path'] for r in menu])
+                for path in ('/','/catalog','/materials','/catalog/'+slug):
+                    _,body,_=call(path,200);nav=MainNavigation(body)
+                    self.assertEqual(nav.count,1);self.assertEqual(nav.links,menu)
+                    for private in private_paths:self.assertNotIn(private.encode(),body)
+                for private in private_paths:self.assertNotIn(private.encode(),response)
+                return menu
+            first_menu=public_menu((old,))
             api='/api/editor';same={'Origin':origin}
             def login(uid):
                 _,_,h=call(api+'/session/password',204,'POST',{'login':'fixture-'+uid.hex,'password':password},same)
@@ -148,6 +181,8 @@ http {{
             with Session(engine) as db,db.begin():self.assertEqual(initialize_entry(db,old,static_url='/static'),1)
             ed_proc=backend('editor',editor_port,True);wait(old)
             self.assertEqual(Meta(call(old,200)[1]).values['logos-editor-entry-path'],old)
+            self.assertEqual(MainNavigation(call(old,200)[1]).count,0)
+            self.assertEqual(public_menu((old,)),first_menu)
             self.assertEqual(json.loads(call(endpoint,200,headers=ah)[1]),{'enabled':True,'path':old,'version':1})
             def qr(path):
                 _,body,h=call(api+'/session/qr',201,'POST',{},same);v=json.loads(body);qr_ids.append(v['id'])
@@ -171,10 +206,12 @@ http {{
             for suffix in ('','/','/settings','/categories','/collections','/drafts/'+uid):
                 _,body,h=call(active+suffix,200);self.assertEqual(Meta(body).values['logos-editor-entry-path'],active)
                 self.assertIn(b'data-fixture="editor"',body);self.assertEqual(h['Cache-Control'],'no-store');self.assertEqual(h['X-Robots-Tag'],'noindex, nofollow')
+                self.assertEqual(MainNavigation(body).count,0);self.assertNotIn(('/catalog/'+slug).encode(),body)
                 call(active+suffix,200,method='HEAD')
                 _,body,h=call(old+suffix,404);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
             for p in ('/','/catalog','/robots.txt','/sitemap.xml','/api/public/v1/sites/logos/settings'):
                 _,body,_=call(p,200);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
+            self.assertEqual(public_menu((old,active)),first_menu)
             for p in ('/catalog/no-such-fixture','/api/unknown','/api/editor/unknown','/api/public/v1/sites/logos/unknown','/logos-editor-assets','/static/no-such-fixture','/some-unknown-route',active+'/unknown',active+'/drafts/invalid'):
                 _,body,_=call(p,404);self.assertNotIn(active.encode(),body);self.assertNotIn(b'data-fixture="editor"',body)
             self.assertEqual(call('/logos-editor-assets/settings',200)[1],b'legacy asset fixture')
@@ -189,8 +226,11 @@ http {{
             try:
                 call(active,503);call(old,503);call(endpoint,503,headers=ah);call(api+'/session/qr',503,'POST',{},same)
                 call('/',200);call('/catalog',200)
+                self.assertEqual(public_menu((old,active)),first_menu)
             finally:
                 with engine.begin() as conn:conn.execute(text('ALTER TABLE editor_entry_settings_unavailable RENAME TO editor_entry_settings'))
             with Session(engine) as db,db.begin():recover_entry(db,admin,old,2,static_url='/static')
             call(old,200);call(active,404);self.assertEqual(json.loads(call(api+'/me',200,headers=ah)[1])['uid'],str(admin))
+            self.assertEqual(MainNavigation(call(old,200)[1]).count,0)
+            self.assertEqual(public_menu((old,active)),first_menu)
             for proc in reversed(processes):stop(proc)

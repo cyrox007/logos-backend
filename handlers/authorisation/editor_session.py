@@ -37,8 +37,8 @@ from components.auth.editor_sessions import (
     revoke_editor_session,
 )
 from components.editorial_drafts import (
-    CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftCreationConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
-    PublicationSlugTaken, create_draft, create_initial_draft, create_editor_category, list_draft_revisions,
+    CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftCreationAbsent, DraftCreationConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
+    PublicationSlugTaken, create_draft, create_initial_draft, verify_initial_draft, create_editor_category, list_draft_revisions,
     list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
     publication_lifecycle, list_published_revisions,
 )
@@ -58,6 +58,8 @@ _MAX_BODY = 256
 _MAX_DRAFT_BODY = 1600 * 1024
 _MAX_CREATE_DRAFT_BODY = 4096
 _MAX_INITIAL_DRAFT_BODY = _MAX_DRAFT_BODY + MAX_METADATA_BYTES + _MAX_CREATE_DRAFT_BODY
+_INITIAL_DRAFT_REQUIRED = {"uid", "slug", "title", "content"}
+_INITIAL_DRAFT_FIELDS = _INITIAL_DRAFT_REQUIRED | {"category_id", "metadata"}
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -236,6 +238,17 @@ def _published_history(token, publication_id, before):
         return list_published_revisions(db, _publication_id(publication_id), before)
 
 
+def _require_initial_media_permissions(db, token, context, payload):
+    content = payload["content"]
+    if context.own_only and isinstance(content, str) and _draft_image_ids(content):
+        raise EditorPermissionDenied("Добавление закрытых изображений недоступно автору")
+    metadata = payload.get("metadata")
+    incoming = metadata.get("reading_context") if isinstance(metadata, dict) else None
+    if isinstance(incoming, dict) and isinstance(incoming.get("attachments"), list):
+        if any(isinstance(row, dict) and isinstance(row.get("asset_id"), str) for row in incoming["attachments"]):
+            require_editor_permission(db, token, "media_write")
+
+
 def _create_draft(token, payload):
     with Database.connect_database(editor=True) as db, db.begin():
         context = require_editor_permission(db, token, "create")
@@ -244,17 +257,43 @@ def _create_draft(token, payload):
             resolve_editor(db, token)
             return result, True
         require_editor_permission(db, token, "write")
-        content = payload["content"]
-        if context.own_only and isinstance(content, str) and _draft_image_ids(content):
-            raise EditorPermissionDenied("Добавление закрытых изображений недоступно автору")
-        metadata = payload.get("metadata")
-        incoming = metadata.get("reading_context") if isinstance(metadata, dict) else None
-        if isinstance(incoming, dict) and isinstance(incoming.get("attachments"), list):
-            if any(isinstance(row, dict) and isinstance(row.get("asset_id"), str) for row in incoming["attachments"]):
-                require_editor_permission(db, token, "media_write")
+        _require_initial_media_permissions(db, token, context, payload)
         result, created = create_initial_draft(db, owner_uid=context.uid, **payload)
         resolve_editor(db, token)
         return result, created
+
+
+def _initial_status(token, publication_id, payload):
+    with Database.connect_database(editor=True) as db, db.begin():
+        context = require_editor_permission(db, token, "create")
+        require_editor_permission(db, token, "write")
+        try:
+            result = verify_initial_draft(db, publication_id=publication_id, owner_uid=context.uid, **payload)
+        except (DraftCreationAbsent, DraftCreationConflict):
+            # Negative verification may also have waited on a row/grant. Do not
+            # return an authoritative absence for an expired or changed session.
+            if resolve_editor(db, token) != context.uid:
+                raise EditorAccessDenied("Нет действующей редакционной сессии")
+            raise
+        # Only a matching unchanged draft can return content. Re-check the current
+        # role without looking up mutable references or creating any rows.
+        _require_initial_media_permissions(db, token, context, payload)
+        if resolve_editor(db, token) != context.uid:
+            raise EditorAccessDenied("Нет действующей редакционной сессии")
+        return result
+
+
+def _initial_draft_value(result):
+    return {"publication_id": str(result.publication_id), "version": result.version,
+            "title": result.title, "content": result.content, "published_version": result.published_version,
+            "state_version": result.state_version, "status": result.status,
+            "category_id": str(result.category_id) if result.category_id else None,
+            "metadata": result.metadata, "cover_asset_id": None}
+
+
+def _initial_conflict_response():
+    return JSONResponse({"detail": "Не удалось подтвердить создание черновика. Проверьте адрес и состояние сохранения.",
+                         "code": "draft_creation_conflict"}, status_code=409, headers=_PRIVATE_HEADERS)
 
 
 def _create_category(token, payload):
@@ -895,8 +934,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if not isinstance(payload, dict):
             return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
         initial = "uid" in payload
-        required = {"slug", "title", "uid", "content"} if initial else {"slug", "title"}
-        allowed_fields = required | ({"category_id", "metadata"} if initial else {"category_id"})
+        required = _INITIAL_DRAFT_REQUIRED if initial else {"slug", "title"}
+        allowed_fields = _INITIAL_DRAFT_FIELDS if initial else required | {"category_id"}
         if not required <= payload.keys() <= allowed_fields:
             return _error(422, "Укажите название, адрес и при необходимости категорию черновика")
         try:
@@ -906,8 +945,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         except EditorAccessDenied:
             return _error(401, "Сессия редактора недействительна")
         except DraftCreationConflict:
-            return JSONResponse({"detail": "Не удалось подтвердить создание черновика. Проверьте адрес и состояние сохранения.",
-                                 "code": "draft_creation_conflict"}, status_code=409, headers=_PRIVATE_HEADERS)
+            return _initial_conflict_response()
         except PublicationSlugTaken:
             return _error(409, "Этот адрес материала уже занят")
         except DraftCategoryInvalid:
@@ -922,12 +960,38 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if not initial:
             return JSONResponse({"publication_id": str(result.publication_id), "version": result.version},
                                 status_code=201, headers=_PRIVATE_HEADERS)
-        return JSONResponse({"publication_id": str(result.publication_id), "version": result.version,
-                             "title": result.title, "content": result.content, "published_version": result.published_version,
-                             "state_version": result.state_version, "status": result.status,
-                             "category_id": str(result.category_id) if result.category_id else None,
-                             "metadata": result.metadata, "cover_asset_id": None},
-                            status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
+        return JSONResponse(_initial_draft_value(result), status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
+
+    @router.post("/drafts/{publication_id}/initial-status")
+    async def initial_status(request: Request, publication_id: str):
+        if not allowed(request):
+            return _error(403, "Черновики доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        payload, error = await _read_json(request, _MAX_INITIAL_DRAFT_BODY)
+        if error is not None:
+            return error
+        if (request.query_params or not isinstance(payload, dict)
+                or not _INITIAL_DRAFT_REQUIRED <= payload.keys() <= _INITIAL_DRAFT_FIELDS):
+            return _error(422, "Передайте исходный запрос создания черновика")
+        try:
+            result = await run_in_threadpool(_initial_status, token, publication_id, payload)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except DraftCreationAbsent:
+            return JSONResponse({"detail": "Черновик не найден", "code": "draft_creation_absent"},
+                                status_code=404, headers=_PRIVATE_HEADERS)
+        except DraftCreationConflict:
+            return _initial_conflict_response()
+        except (ValueError, RecursionError):
+            return _error(422, "Передайте исходный запрос создания черновика")
+        except (DraftNotFound, SQLAlchemyError):
+            # Unavailable or inconsistent state is not authoritative absence.
+            return _error(503, "Не удалось проверить создание черновика")
+        return JSONResponse(_initial_draft_value(result), headers=_PRIVATE_HEADERS)
 
     @router.get("/drafts/{publication_id}")
     async def get_draft(request: Request, publication_id: str):

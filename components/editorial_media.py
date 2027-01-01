@@ -146,13 +146,22 @@ def prepare_editor_image(raw, mime, filename):
     return name, extension, mime, data
 
 
+def private_media_bytes(session):
+    """Called under media_reference_guard: live bytes plus unexpired staging."""
+    session.execute(text('DELETE FROM editor_article_imports WHERE expires_at <= now()'))
+    session.execute(text('DELETE FROM editor_article_import_cancellations WHERE expires_at <= now()'))
+    used = session.execute(select(func.coalesce(func.sum(_MEDIA.c.size_bytes), 0)).where(_MEDIA.c.private_image.is_not(None))).scalar_one()
+    reserved = session.scalar(text('SELECT COALESCE(sum(normalized_bytes),0) FROM editor_article_import_images WHERE image_bytes IS NOT NULL'))
+    return used + reserved
+
+
 def store_editor_image(session, image):
     """Запись и общий лимит атомарны; авторизацию проверяет вызывающий код."""
     name, extension, mime, data = image
     m = _MEDIA.c
     # Общий ключ блокировки квоты для всех процессов Логоса в этой БД.
     media_reference_guard(session)
-    used = session.execute(select(func.coalesce(func.sum(m.size_bytes), 0)).where(m.private_image.is_not(None))).scalar_one()
+    used = private_media_bytes(session)
     if used + len(data) > MAX_LIBRARY_BYTES:
         raise MediaLibraryFull
     uid = uuid4()

@@ -935,6 +935,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     def _import_error(code, status=422):
         messages = {"import_invalid": "Проверьте HTML, изображения и контрольные суммы",
                     "import_conflict": "Импорт уже завершён, занят или параметры изменились",
+                    "import_cancelled": "Этот импорт явно отменён; повторное создание запрещено",
                     "import_incomplete": "Загрузите все изображения перед сохранением черновика",
                     "import_quota": "Закрытая медиатека заполнена",
                     "import_not_found": "Импорт не найден или срок хранения истёк"}
@@ -1002,6 +1003,10 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     async def begin_article_import(request: Request):
         return await import_response(request, article_import.begin, body="json")
 
+    @router.get("/article-imports/current")
+    async def current_article_import(request: Request):
+        return await import_response(request, article_import.current)
+
     @router.get("/article-imports/{uid}")
     async def get_article_import(request: Request, uid: str):
         return await import_response(request, article_import.status, uid)
@@ -1013,6 +1018,10 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.post("/article-imports/{uid}/complete")
     async def complete_article_import(request: Request, uid: str):
         return await import_response(request, article_import.complete, uid)
+
+    @router.post("/article-imports/{uid}/cancel")
+    async def cancel_article_import(request: Request, uid: str):
+        return await import_response(request, article_import.cancel, uid)
 
     @router.delete("/article-imports/{uid}")
     async def discard_article_import(request: Request, uid: str):

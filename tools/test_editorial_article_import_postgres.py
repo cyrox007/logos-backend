@@ -1,5 +1,6 @@
 """Direct article import over actual local HTTPS/PostgreSQL, synthetic only."""
 import hashlib
+import http.client
 import json
 import os
 import ssl
@@ -65,7 +66,7 @@ class ArticleImport(TestCase):
                 response=exc
             with response:
                 value=response.read()
-                self.assertEqual(response.status,expected,(method,path,response.status,value[:300]))
+                self.assertIn(response.status,expected if isinstance(expected,tuple) else (expected,),(method,path,response.status,value[:300]))
                 return json.loads(value) if response.headers.get('Content-Type','').startswith('application/json') else value
         base='/api/editor'; route=base+'/article-imports'; public='/api/public/v1/sites/logos/publications/'
         category=call('POST',base+'/categories',201,{'slug':prefix+'-rubric','title':'Стендовая рубрика','parent_id':None})['id']
@@ -90,10 +91,24 @@ class ArticleImport(TestCase):
         for bad in ['<script>x</script>', '<img src="https://example.test/a.png" alt="x">', '<a href="https://@example.test/" data-logos-citation="true">x</a>', '<p id="dup"></p><p id="dup"></p>', '<p><a href="#missing">x</a></p>', '<p onclick="evil()">x</p>']:
             broken=dict(p,content=p['content']+bad)
             self.assertEqual(call('POST',route,422,broken)['code'],'import_invalid')
+        self.assertIsNone(call('GET',route+'/current',200))
+        call('GET',route+'/current',401,token=None)
+        call('GET',route+'/current',403,token=tokens[2])
+        call('GET',route+'/current',403,request_origin='https://evil.example.test')
         self.assertEqual(call('POST',route,201,p)['status'],'uploading')
+        current=call('GET',route+'/current',200)
+        self.assertEqual(set(current),{'uid','status','images','expires_at','fingerprint'})
+        self.assertEqual(current['uid'],uid);self.assertEqual(current['status'],'uploading')
+        self.assertEqual(len(current['images']),13);self.assertTrue(current['expires_at'])
+        self.assertEqual(current['fingerprint'],hashlib.sha256(json.dumps(p,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        self.assertIsNone(call('GET',route+'/current',200,token=tokens[1]))
         self.assertEqual(call('POST',route,200,p),call('GET',entry,200))
         self.assertEqual(call('GET',entry,404,token=tokens[1])['code'],'import_not_found')
         call('POST',route,404,p,token=tokens[1]);call('POST',entry+'/complete',404,token=tokens[1]);call('DELETE',entry,404,token=tokens[1])
+        self.assertEqual(call('POST',entry+'/cancel',200,token=tokens[1]),{'uid':uid,'status':'cancelled'})
+        absent=str(uuid4());self.assertEqual(call('POST',route+'/'+absent+'/cancel',200,token=tokens[1]),{'uid':absent,'status':'cancelled'})
+        self.assertEqual(call('GET',entry,200)['status'],'uploading')
+        self.assertEqual(call('POST',route,409,p,token=tokens[1])['code'],'import_cancelled')
         self.assertEqual(call('POST',route,409,dict(p,title='Changed'))['code'],'import_conflict')
         self.assertEqual(call('POST',entry+'/complete',409)['code'],'import_incomplete')
         call('PUT',entry+'/images/i1',404,raw=files['i1'],mime='image/png',token=tokens[1])
@@ -104,6 +119,8 @@ class ArticleImport(TestCase):
         for key,raw in files.items():
             state=call('PUT',entry+'/images/'+key,200,raw=raw,mime='image/png')
             if key=='i1':
+                self.assertEqual(call('GET',route+'/current',200)['images'],state['images'])
+                call('POST',route,409,dict(p,uid=str(uuid4()),slug=prefix+'-second-open'))
                 with ThreadPoolExecutor(2) as pool:
                     results=list(pool.map(lambda _:call('PUT',entry+'/images/'+key,200,raw=raw,mime='image/png'),range(2)))
                 self.assertEqual(results,[state,state])
@@ -135,6 +152,11 @@ class ArticleImport(TestCase):
             self.assertEqual(draft['content'],want)
             self.assertEqual(call('POST',route,200,p),completed)
         finish(p,files)
+        self.assertEqual(call('POST',entry+'/cancel',200),{'uid':uid,'status':'draft_exists','publication_id':uid})
+        with engine.begin() as conn:conn.execute(text("UPDATE editor_article_imports SET expires_at=now()-interval '1 second' WHERE id=:id"),{'id':UUID(uid)})
+        call('GET',entry,404)
+        self.assertEqual(call('POST',entry+'/cancel',200),{'uid':uid,'status':'draft_exists','publication_id':uid})
+        self.assertIsNone(call('GET',route+'/current',200))
         for count,suffix in [(11,'two'),(46,'three')]:
             p,files=packet(count,suffix);entry=route+'/'+p['uid'];call('POST',route,201,p)
             before=count_media()
@@ -143,16 +165,92 @@ class ArticleImport(TestCase):
         self.assertEqual(count_media(),70);self.assertEqual(len(set(assets)),70)
         p,files=packet(1,'discard');entry=route+'/'+p['uid'];call('POST',route,201,p)
         call('PUT',entry+'/images/i1',200,raw=files['i1'],mime='image/png')
-        call('DELETE',entry,204);call('GET',entry,404);self.assertEqual(count_media(),70)
+        call('DELETE',entry,204);call('GET',entry,404);self.assertEqual(call('POST',route,409,p)['code'],'import_cancelled');self.assertIsNone(call('GET',route+'/current',200));self.assertEqual(count_media(),70)
         # Expiry releases reserved bytes and cannot create or publish a draft.
         p,files=packet(1,'expiry');entry=route+'/'+p['uid'];call('POST',route,201,p)
         call('PUT',entry+'/images/i1',200,raw=files['i1'],mime='image/png')
         with engine.begin() as conn:
             conn.execute(text("UPDATE editor_article_imports SET expires_at=now()-interval '1 second' WHERE id=:id"),{'id':UUID(p['uid'])})
-        call('GET',entry,404);call('GET',public+p['slug'],404);self.assertEqual(count_media(),70)
+        self.assertIsNone(call('GET',route+'/current',200));call('GET',entry,404);call('GET',public+p['slug'],404);self.assertEqual(count_media(),70)
         with engine.connect() as conn:
             self.assertEqual(conn.scalar(text('SELECT count(*) FROM editor_article_import_images WHERE image_bytes IS NOT NULL AND import_id IN (SELECT id FROM editor_article_imports WHERE owner_uid=:id)'),{'id':users[0]}),0)
             self.assertEqual(conn.scalar(text('SELECT count(*) FROM publications WHERE slug LIKE :p AND draft_version=1 AND NOT is_published'),{'p':prefix+'-%'}),3)
+
+        # Cancellation is authoritative even when the first POST is delayed.
+        p,files=packet(1,'cancel-before');entry=route+'/'+p['uid']
+        call('POST',entry+'/cancel',401,token=None);call('POST',entry+'/cancel',403,token=tokens[2])
+        call('POST',entry+'/cancel',403,request_origin='https://evil.example.test')
+        cancelled={'uid':p['uid'],'status':'cancelled'}
+        self.assertEqual(call('POST',entry+'/cancel',200),cancelled)
+        self.assertEqual(call('POST',route,409,p)['code'],'import_cancelled')
+        self.assertEqual(call('POST',entry+'/cancel',200),cancelled)
+        self.assertIsNone(call('GET',route+'/current',200))
+        # Actual HTTPS first request is already in flight but its JSON body is
+        # incomplete. Explicit cancellation wins before the rest arrives.
+        p,files=packet(1,'delayed-begin');entry=route+'/'+p['uid'];body=json.dumps(p).encode()
+        endpoint=urlsplit(origin)
+        partial=http.client.HTTPSConnection(endpoint.hostname,endpoint.port,timeout=10,
+                    context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT']))
+        try:
+            partial.putrequest('POST',route)
+            for k,v in {'Origin':origin,'Cookie':'__Secure-logos-editor='+tokens[0],
+                        'Content-Type':'application/json','Content-Length':str(len(body))}.items():partial.putheader(k,v)
+            partial.endheaders();partial.send(body[:len(body)//2])
+            self.assertEqual(call('POST',entry+'/cancel',200),{'uid':p['uid'],'status':'cancelled'})
+            partial.send(body[len(body)//2:])
+            with partial.getresponse() as resp:
+                self.assertEqual(resp.status,409);self.assertEqual(json.loads(resp.read())['code'],'import_cancelled')
+        finally:partial.close()
+        self.assertIsNone(call('GET',route+'/current',200));call('GET',public+p['slug'],404)
+        p,files=packet(1,'cancel-race');entry=route+'/'+p['uid']
+        with ThreadPoolExecutor(2) as pool:
+            begin=pool.submit(call,'POST',route,(201,409),p)
+            cancel=pool.submit(call,'POST',entry+'/cancel',200)
+            begin.result();self.assertEqual(cancel.result(),{'uid':p['uid'],'status':'cancelled'})
+        self.assertIsNone(call('GET',route+'/current',200))
+        self.assertEqual(call('POST',route,409,p)['code'],'import_cancelled')
+        call('GET',public+p['slug'],404)
+        # Concurrent complete/cancel has exactly one terminal interpretation.
+        p,files=packet(1,'complete-cancel-race');entry=route+'/'+p['uid'];call('POST',route,201,p)
+        call('PUT',entry+'/images/i1',200,raw=files['i1'],mime='image/png')
+        with ThreadPoolExecutor(2) as pool:
+            completed=pool.submit(call,'POST',entry+'/complete',(200,404))
+            cancelled=pool.submit(call,'POST',entry+'/cancel',200)
+            completion=completed.result();terminal=cancelled.result()
+        if terminal['status']=='draft_exists':
+            self.assertEqual(completion['status'],'completed')
+            aid=completion['images'][0]['asset_id']
+            self.assertEqual(call('GET',base+'/drafts/'+p['uid'],200)['version'],1)
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM publications WHERE id=:id'),{'id':UUID(p['uid'])})
+                conn.execute(text('DELETE FROM media_assets WHERE id=:id'),{'id':UUID(aid)})
+        else:
+            self.assertEqual(terminal['status'],'cancelled');self.assertEqual(completion['code'],'import_not_found')
+            self.assertEqual(call('POST',route,409,p)['code'],'import_cancelled')
+        call('GET',public+p['slug'],404);self.assertEqual(count_media(),70)
+        # Reserve a cancellation slot for live imports even when explicit
+        # absent-UID cancellation reaches the owner's bound.
+        p,files=packet(1,'cancel-capacity');entry=route+'/'+p['uid'];call('POST',route,201,p)
+        added=[]
+        with engine.begin() as conn:
+            own=conn.scalar(text('SELECT count(*) FROM editor_article_import_cancellations WHERE owner_uid=:owner'),{'owner':users[0]})
+            for _ in range(127-own):
+                tid=uuid4();added.append(tid)
+                conn.execute(text("INSERT INTO editor_article_import_cancellations(owner_uid,import_id,expires_at) VALUES(:owner,:id,now()+interval '24 hours')"),{'owner':users[0],'id':tid})
+        self.assertEqual(call('POST',route+'/'+str(uuid4())+'/cancel',409)['code'],'import_conflict')
+        self.assertEqual(call('POST',entry+'/cancel',200)['status'],'cancelled')
+        self.assertEqual(call('POST',route,409,p)['code'],'import_cancelled')
+        self.assertIsNone(call('GET',route+'/current',200))
+        with engine.begin() as conn:
+            conn.execute(text('DELETE FROM editor_article_import_cancellations WHERE owner_uid=:owner AND import_id=ANY(:ids)'),{'owner':users[0],'ids':added})
+        # Cancellation must not edit a user-owned published article either.
+        control_uid=str(uuid4());control_slug=prefix+'-explicit-published-control'
+        control=call('POST',base+'/drafts',201,{'uid':control_uid,'slug':control_slug,'title':'Контроль','content':'<p>Синтетический контроль</p>','category_id':category})
+        call('POST',base+'/drafts/'+control_uid+'/publish',200,{'expected_version':control['version'],'expected_state_version':control['state_version'],'include_images':False})
+        before=call('GET',public+control_slug,200)
+        self.assertEqual(call('POST',route+'/'+control_uid+'/cancel',200),{'uid':control_uid,'status':'draft_exists','publication_id':control_uid})
+        self.assertEqual(call('GET',public+control_slug,200),before)
+
 
         # Fill the isolated byte budget using bounded synthetic DB fixtures.
         # Capacity counts staged bytes as well as existing private media, for

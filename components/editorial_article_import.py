@@ -22,6 +22,8 @@ _PREFIX = '/api/editor/import-media/'
 _MIMES = {'image/png', 'image/jpeg', 'image/webp'}
 _MAX_IMAGES = 48
 _MAX_SESSIONS = 64
+_MAX_CANCELLATIONS = 1024
+_MAX_OWNER_CANCELLATIONS = 128
 
 
 class ImportError(ValueError):
@@ -147,6 +149,23 @@ def _manifest(payload):
 def _lock(db):
     media_reference_guard(db)
     db.execute(text('DELETE FROM editor_article_imports WHERE expires_at <= now()'))
+    db.execute(text('DELETE FROM editor_article_import_cancellations WHERE expires_at <= now()'))
+
+
+def _cancelled(db, owner, uid):
+    return db.scalar(text('SELECT EXISTS(SELECT 1 FROM editor_article_import_cancellations WHERE owner_uid=:owner AND import_id=:id)'), {'owner':owner,'id':uid})
+
+
+def _cancellation_capacity(db, owner):
+    # Every active import reserves one cancellation slot. An explicit exit
+    # from pending therefore cannot be crowded out by absent-UID requests.
+    total = db.scalar(text("SELECT (SELECT count(*) FROM editor_article_import_cancellations)+(SELECT count(*) FROM editor_article_imports WHERE NOT completed)"))
+    own = db.scalar(text("SELECT (SELECT count(*) FROM editor_article_import_cancellations WHERE owner_uid=:owner)+(SELECT count(*) FROM editor_article_imports WHERE owner_uid=:owner AND NOT completed)"), {'owner':owner})
+    _require(total < _MAX_CANCELLATIONS and own < _MAX_OWNER_CANCELLATIONS, 'import_conflict')
+
+
+def _record_cancel(db, owner, uid):
+    db.execute(text("INSERT INTO editor_article_import_cancellations(owner_uid,import_id,expires_at) VALUES(:owner,:id,now()+interval '24 hours') ON CONFLICT DO NOTHING"), {'owner':owner,'id':uid})
 
 
 def _row(db, uid, owner):
@@ -170,12 +189,14 @@ def _state(db, row):
 def begin(db, owner, payload):
     uid, _, _, digest = _manifest(payload)
     _lock(db)
+    _require(not _cancelled(db,owner,uid), 'import_cancelled')
     row = db.execute(text('SELECT * FROM editor_article_imports WHERE id=:id'), {'id':uid}).mappings().one_or_none()
     if row is not None:
         _require(row['owner_uid'] == owner, 'import_not_found')
         _require(row['request_hash'] == digest, 'import_conflict')
         return _state(db,row), False
     _required_category(db, payload['category_id'])
+    _cancellation_capacity(db,owner)
     _require(db.scalar(text('SELECT count(*) FROM editor_article_imports')) < _MAX_SESSIONS, 'import_conflict')
     _require(not db.scalar(text('SELECT EXISTS(SELECT 1 FROM editor_article_imports WHERE owner_uid=:owner AND NOT completed)'), {'owner':owner}), 'import_conflict')
     _require(not db.scalar(text('SELECT EXISTS(SELECT 1 FROM publications WHERE id=:id OR slug=:slug)'), {'id':uid,'slug':payload['slug']}), 'import_conflict')
@@ -190,6 +211,19 @@ def status(db, owner, uid):
                      {'id':_creation_uid(uid),'owner':owner}).mappings().one_or_none()
     # Absence is returned after committing expiry cleanup, not by rolling it back.
     return _state(db,row) if row is not None else None
+
+
+def current(db, owner):
+    """Recover the only open import for this editor after local pointer loss."""
+    _lock(db)
+    row = db.execute(text('SELECT * FROM editor_article_imports WHERE owner_uid=:owner AND NOT completed FOR UPDATE'),
+                     {'owner':owner}).mappings().one_or_none()
+    if row is None:
+        return None
+    result = _state(db,row)
+    result['expires_at'] = row['expires_at'].isoformat()
+    result['fingerprint'] = row['request_hash']
+    return result
 
 
 def upload(db, owner, uid, key, raw, mime):
@@ -237,8 +271,33 @@ def complete(db, owner, uid):
     return _state(db,_row(db,row['id'],owner))
 
 
+def cancel(db, owner, uid):
+    """Explicit terminal exit, even if a begin request has not committed yet.
+
+    Return only owner facts. A foreign UUID is indistinguishable from an absent
+    UUID: record cancellation of *this editor's* request, never modify foreign
+    data. Publication identity remains authoritative after a receipt expires.
+    """
+    identity = _creation_uid(uid)
+    _lock(db)
+    own_publication = db.scalar(text('SELECT EXISTS(SELECT 1 FROM publications WHERE id=:id AND owner_uid=:owner)'), {'id':identity,'owner':owner})
+    row = db.execute(text('SELECT id FROM editor_article_imports WHERE id=:id AND owner_uid=:owner AND NOT completed FOR UPDATE'),
+                     {'id':identity,'owner':owner}).one_or_none()
+    if row is not None:
+        # Existing pending session reserves the tombstone slot. A separately
+        # created own publication must not strand unrelated staging bytes.
+        db.execute(text('DELETE FROM editor_article_imports WHERE id=:id AND owner_uid=:owner'), {'id':identity,'owner':owner})
+        _record_cancel(db,owner,identity)
+    if own_publication:
+        return {'uid':uid,'status':'draft_exists','publication_id':uid}
+    if row is None and not _cancelled(db,owner,identity):
+        _cancellation_capacity(db,owner)
+        _record_cancel(db,owner,identity)
+    return {'uid':uid,'status':'cancelled'}
+
+
 def discard(db, owner, uid):
     _lock(db)
     row = _row(db, _creation_uid(uid), owner)
     _require(not row['completed'], 'import_conflict')
-    db.execute(text('DELETE FROM editor_article_imports WHERE id=:id'), {'id':row['id']})
+    _require(cancel(db,owner,uid)['status']=='cancelled','import_conflict')

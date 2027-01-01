@@ -149,6 +149,7 @@ def prepare_editor_image(raw, mime, filename):
 def private_media_bytes(session):
     """Called under media_reference_guard: live bytes plus unexpired staging."""
     session.execute(text('DELETE FROM editor_article_imports WHERE expires_at <= now()'))
+    session.execute(text('DELETE FROM editor_article_import_cancellations WHERE expires_at <= now()'))
     used = session.execute(select(func.coalesce(func.sum(_MEDIA.c.size_bytes), 0)).where(_MEDIA.c.private_image.is_not(None))).scalar_one()
     reserved = session.scalar(text('SELECT COALESCE(sum(normalized_bytes),0) FROM editor_article_import_images WHERE image_bytes IS NOT NULL'))
     return used + reserved

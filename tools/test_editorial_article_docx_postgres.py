@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from components.auth.editor_sessions import issue_after_verified_login
 from components.editorial_article_docx import DOCX_MIME,DOCX_MAX_BYTES
 from components.editorial_article_origins import digest
@@ -31,6 +32,8 @@ class DocxArticle(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
         self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
+        script=ScriptDirectory.from_config(Config('alembic.ini'));head=script.get_current_head()
+        self.assertIn('logos_0035_article_docx_origin',[r.revision for r in script.iterate_revisions(head,'base')])
         owners=[uuid4() for _ in range(6)];prefix='m1354-'+uuid4().hex[:12];category=None
         with Session(engine) as db,db.begin():
             tokens=[]
@@ -212,7 +215,7 @@ class DocxArticle(TestCase):
             with oversized.getresponse() as response:self.assertEqual(response.status,413)
         finally:oversized.close()
         with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0034_article_import_origin')
-        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0035_article_docx_origin')
+        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
         if os.environ.get('LOGOS_TEST_BACKUP_RESTORE')=='1':
             restored='logos_docx_origin_'+uuid4().hex+'_test';admin=create_engine(target.set(database='postgres'),isolation_level='AUTOCOMMIT')
             env={**os.environ,'PGPASSWORD':target.password or ''};args=['-h',target.host,'-p',str(target.port),'-U',target.username]
@@ -227,7 +230,7 @@ class DocxArticle(TestCase):
                             actual=conn.execute(text('SELECT original,conversion_manifest,image_manifest FROM research_article_import_origins WHERE publication_id=:id'),{'id':uid}).mappings().one()
                             self.assertEqual(bytes(actual['original']),raw);self.assertEqual(actual['conversion_manifest']['manifest'],manifest)
                             self.assertEqual(actual['image_manifest'],receipt['image_manifest'])
-                            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0035_article_docx_origin')
+                            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
                     finally:clone.dispose()
                 finally:
                     with admin.connect() as conn:conn.exec_driver_sql('DROP DATABASE '+restored+' WITH (FORCE)')

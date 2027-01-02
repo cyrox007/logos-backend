@@ -1044,7 +1044,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                     raw,sha,uid=await run_in_threadpool(_import_operation,token,expected_actor,operation,*args)
                     return Response(raw,media_type=DOCX_MIME,headers={**_PRIVATE_HEADERS,
                         "Content-Disposition":f'attachment; filename="original-{uid}.docx"',
-                        "X-Logos-Source-Sha256":sha})
+                        "X-Logos-Source-Sha256":sha,"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
                 finally:
                     docx_slots.release()
             elif body == "image":
@@ -1139,7 +1139,9 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
 
     def _research_operation(token, expected_actor, permission, operation, *args):
         with Database.connect_database(editor=True) as db, db.begin():
-            context = require_editor_permission(db, token, permission)
+            context = require_editor_permission(db, token, "create" if permission=="note-docx-create" else permission)
+            if permission=="note-docx-create" and not {"read","create","write"}<=set(context.permissions):
+                raise EditorPermissionDenied()
             if context.uid != expected_actor:
                 raise research.ResearchActorMismatch()
             result = operation(db, context.uid, *args)
@@ -1163,6 +1165,44 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             params = dict(request.query_params)
             if len(params) != len(request.query_params.multi_items()) or (params and not query):
                 raise ValueError()
+            if body=="note-docx" or operation is note_import.docx_original:
+                from components.editorial_article_docx import DOCX_MIME
+                if body=="note-docx" and request.headers.get("content-type","").strip().lower()!=note_import.DOCX_FRAME_MIME:
+                    return _error(415,"Ожидается исходный DOCX в ограниченном пакете заметки")
+                await run_in_threadpool(_research_operation,token,actor,permission,lambda db,owner:None)
+                # Same process slot and budgets as article DOCX. The shared
+                # converter also uses one cross-worker PostgreSQL try-lock.
+                try:
+                    docx_slots.acquire_nowait()
+                except WouldBlock:
+                    return _import_error("import_docx_busy",429)
+                try:
+                    if body=="note-docx":
+                        length=request.headers.get("content-length")
+                        if length is not None:
+                            try:size=int(length)
+                            except ValueError:return _error(422,"Проверьте размер пакета DOCX")
+                            if size<1:return _error(422,"Пустой пакет DOCX")
+                            if size>note_import.DOCX_FRAME_LIMIT:return _error(413,"Пакет DOCX превышает допустимый размер")
+                    budget_for_request=docx_budget if body=="note-docx" else docx_download_budget
+                    delay=budget_for_request.retry_after(str(actor))
+                    if delay is not None:
+                        return _error(429,"Слишком много запросов DOCX. Повторите позже",**{"Retry-After":str(delay)})
+                    if body=="note-docx":
+                        raw,error=await _read_body(request,note_import.DOCX_FRAME_LIMIT,timeout=30)
+                        if error is not None:return error
+                        result=await run_in_threadpool(_research_operation,token,actor,permission,operation,raw)
+                        if operation is note_import.docx_commit:
+                            value,created=result
+                            return JSONResponse(value,status_code=201 if created else 200,headers=_PRIVATE_HEADERS)
+                        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+                    raw,sha,uid=await run_in_threadpool(_research_operation,token,actor,permission,operation,*args)
+                    return Response(raw,media_type=DOCX_MIME,headers={**_PRIVATE_HEADERS,
+                        "Content-Disposition":f'attachment; filename="original-{uid}.docx"',
+                        "X-Logos-Source-Sha256":sha,"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin",
+                        "Content-Security-Policy":"default-src 'none'; sandbox"})
+                finally:
+                    docx_slots.release()
             if body == "file":
                 mime=request.headers.get("content-type","").strip().lower()
                 names=request.headers.getlist("x-logos-filename")
@@ -1203,6 +1243,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(409, "Сессия или версия изменилась. Проверьте текущие данные.")
         except MarkdownDiagnostic as exc:
             return JSONResponse({"detail":"Markdown требует ручной проверки","code":"markdown_unsupported","reason":exc.reason,"line":exc.line}, status_code=422, headers=_PRIVATE_HEADERS)
+        except article_import.ImportError as exc:
+            return _import_error(exc.code,429 if exc.code=="import_docx_busy" else 422,reason=exc.reason)
         except (ValueError, TypeError, RecursionError):
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:
@@ -1215,6 +1257,18 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/note-imports/docx-preview")
+    async def preview_note_import_docx(request: Request):
+        return await research_response(request,"note-docx-create",note_import.docx_preview,body="note-docx")
+
+    @router.post("/note-imports/docx-commit")
+    async def commit_note_import_docx(request: Request):
+        return await research_response(request,"note-docx-create",note_import.docx_commit,body="note-docx")
+
+    @router.get("/note-imports/{uid}/docx-original")
+    async def download_note_import_docx(request: Request,uid: str):
+        return await research_response(request,"read",note_import.docx_original,uid)
 
     @router.post("/note-imports/preview")
     async def preview_note_import(request: Request):

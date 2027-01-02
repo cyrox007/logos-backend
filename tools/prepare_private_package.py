@@ -17,12 +17,15 @@ from components.editorial_article_import import _ImportSource, _KEY, _MAX_IMAGES
 from components.editorial_drafts import _draft_content, _draft_title
 from components.editorial_markdown import convert_markdown, MarkdownDiagnostic
 from components.editorial_notes import _check
+from tools.private_typed_package import TYPED_TARGETS,validate_typed_text
 from tools.prepare_private_docx import (
     Converter, DocxDiagnostic, KEY, MIMES, image_info, read_archive,
 )
 
 FORMAT = 'logos-research-package-v1'
 POLICY = 'logos-offline-package/1'
+FORMAT_V2 = 'logos-research-package-v2'
+POLICY_V2 = 'logos-offline-package/2'
 MAX_ARCHIVE = 24 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
 MAX_NESTED = 32 * 1024 * 1024
@@ -127,10 +130,12 @@ def manifest(parts):
                           parse_constant=lambda _: (_ for _ in ()).throw(PackageDiagnostic('invalid_manifest')))
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise PackageDiagnostic('invalid_manifest') from None
-    require(isinstance(data, dict) and set(data) == {'format', 'units'} and data['format'] == FORMAT,
+    require(isinstance(data, dict) and set(data) == {'format', 'units'} and data['format'] in (FORMAT,FORMAT_V2),
             'invalid_manifest')
     require(isinstance(data['units'], list) and 1 <= len(data['units']) <= MAX_UNITS, 'unit_count')
-    return data['units']
+    if data['format']==FORMAT_V2:
+        require(any(isinstance(unit,dict) and unit.get('target') in TYPED_TARGETS for unit in data['units']), 'v2_typed_unit_required')
+    return data['format'],data['units']
 
 
 def source_file(spec, parts):
@@ -143,14 +148,16 @@ def source_file(spec, parts):
     return path, parts[path]
 
 
-def prepare_units(parts):
+def prepare_units(parts,format_version,declared_units):
     units, inputs, source_paths, ids, origins = [], {'manifest.json'}, set(), set(), set()
     nested_total = output_size = 0
-    for unit in manifest(parts):
+    for unit in declared_units:
         uid = None
         try:
-            require(isinstance(unit, dict) and set(unit) == {'key', 'identity', 'target', 'title', 'format',
-                    'source', 'images'}, 'invalid_unit_manifest')
+            typed=isinstance(unit,dict) and unit.get('target') in TYPED_TARGETS
+            base_fields={'key','identity','target','title','format','source','images'}
+            require(isinstance(unit,dict) and set(unit)==(base_fields|{'target_metadata'} if typed and format_version==FORMAT_V2 else base_fields), 'invalid_unit_manifest')
+            require(not typed or format_version==FORMAT_V2,'v2_typed_unit_required')
             uid = unit['key']
             require(isinstance(uid, str) and UNIT.fullmatch(uid) and uid not in ids, 'duplicate_or_invalid_unit')
             ids.add(uid)
@@ -165,7 +172,7 @@ def prepare_units(parts):
             require(origin not in origins, 'duplicate_origin')
             origins.add(origin)
             target, fmt, title = unit['target'], unit['format'], unit['title']
-            require(target in ('note', 'publication-draft') and isinstance(fmt, str) and fmt in SOURCES
+            require(target in ('note', 'publication-draft')+TYPED_TARGETS and isinstance(fmt, str) and fmt in SOURCES
                     and isinstance(title, str) and len(title) <= 255
                     and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in title),
                     'invalid_unit_target')
@@ -177,6 +184,7 @@ def prepare_units(parts):
                     'image_count')
             require(not unit['images'] or (target == 'publication-draft' and fmt == 'html'),
                     'images_require_html_article')
+            require(not typed or (fmt=='txt' and not unit['images']),'typed_txt_required')
             media, refs, conversion, images = {}, [], None, []
             if fmt == 'docx':
                 inner = read_archive(raw)
@@ -192,7 +200,11 @@ def prepare_units(parts):
             else:
                 text = raw.decode('utf-8')
                 require(text.strip() and '\0' not in text, 'empty_or_invalid_text')
-                if fmt == 'markdown':
+                if typed:
+                    try:canonical=validate_typed_text(target,title,text,unit['target_metadata'])
+                    except (ValueError,TypeError,UnicodeError,RecursionError):raise PackageDiagnostic('invalid_typed_metadata') from None
+                    canonical_format='text'
+                elif fmt == 'markdown':
                     canonical, conversion = convert_markdown(text)
                     canonical_format = 'html'
                 elif fmt == 'html':
@@ -216,7 +228,9 @@ def prepare_units(parts):
                     refs.append({'key': key, 'sha256': info['sha256'], 'file': info['file']})
                     if not any(x['path'] == image_path for x in images):
                         images.append(info)
-            if target == 'note':
+            if typed:
+                require(not refs and not media and canonical_format=='text' and canonical.encode('utf-8')==raw,'typed_original_mismatch')
+            elif target == 'note':
                 require(not refs and not media, 'note_images_unsupported')
                 _check({'title': title, 'content': canonical, 'content_format': canonical_format,
                         'provenance_kind': 'unknown', 'provenance_detail': '', 'observed_at': None})
@@ -237,7 +251,8 @@ def prepare_units(parts):
                 'original_path': path, 'original_sha256': digest(raw), 'original_size': len(raw),
                 'canonical_format': canonical_format, 'canonical_file': 'canonical.html' if canonical_format == 'html' else 'canonical.txt',
                 'canonical_sha256': digest(canonical_raw), 'canonical_size': len(canonical_raw),
-                'conversion': conversion, 'media': images, 'image_refs': refs, 'not_uploaded': True}
+                'conversion': conversion, 'media': images, 'image_refs': refs, 'not_uploaded': True,
+                **({'target_metadata':unit['target_metadata']} if typed else {})}
             metadata = json_bytes(conversion_manifest)
             output_size += len(raw) + len(canonical_raw) + len(metadata) + sum(map(len, media.values()))
             require(output_size <= MAX_OUTPUT, 'output_size')
@@ -263,8 +278,8 @@ def prepare(source, output):
         require(stat.S_ISREG(os.fstat(f.fileno()).st_mode), 'input_not_zip')
         raw = f.read(MAX_ARCHIVE + 1)
     parts = zip_parts(raw)
-    units = prepare_units(parts)
-    index = {'parser': POLICY, 'archive_size': len(raw), 'archive_sha256': digest(raw),
+    version,declared=manifest(parts);units=prepare_units(parts,version,declared)
+    index = {'parser': POLICY if version==FORMAT else POLICY_V2, 'archive_size': len(raw), 'archive_sha256': digest(raw),
              'archive_file': 'original.zip', 'source_manifest_sha256': digest(parts['manifest.json']),
              'units': [{'key': m['key'], 'manifest_file': 'units/' + m['key'] + '/manifest.json',
                         'manifest_sha256': digest(meta), 'original_sha256': m['original_sha256'],

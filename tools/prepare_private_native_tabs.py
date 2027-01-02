@@ -12,10 +12,11 @@ import tempfile
 import zipfile
 
 from tools.prepare_private_package import (
-    FORMAT, MAX_ARCHIVE, MAX_FILES, MAX_MANIFEST, MAX_MEDIA, MAX_TEXT, MAX_UNITS,
+    FORMAT, FORMAT_V2, MAX_ARCHIVE, MAX_FILES, MAX_MANIFEST, MAX_MEDIA, MAX_TEXT, MAX_UNITS,
     PATH, SHA, UNIT, SOURCES, PackageDiagnostic, digest, json_bytes, prepare, require, unique_object,
 )
 from tools.prepare_private_docx import KEY, MIMES
+from tools.private_typed_package import TYPED_TARGETS
 
 POLICY = 'logos-offline-native-tabs/1'
 MAPPING = 'logos-native-docs-tab-selection-v1'
@@ -125,14 +126,17 @@ def selections(metadata, metadata_sha, selection, rows):
                     isinstance(item['reason'], str) and item['reason'] in EXCLUSIONS,
                     'explicit_exclusion_required')
         else:
-            require(decision == 'include' and keys(item, ('tab_id','decision','key','logical_role','target','format','title','source','images','source_assurance')) and
+            typed=item.get('target') in TYPED_TARGETS
+            required=('tab_id','decision','key','logical_role','target','format','title','source','images','source_assurance')
+            require(decision == 'include' and keys(item, required+('target_metadata',) if typed else required) and
                     item['source_assurance'] == 'user_supplied_per_tab_export' and
                     isinstance(item['key'], str) and UNIT.fullmatch(item['key']) and item['key'] not in unit_keys and
-                    native_id(item['logical_role'], 80) and item['target'] in ('note','publication-draft') and
+                    native_id(item['logical_role'], 80) and item['target'] in ('note','publication-draft')+TYPED_TARGETS and
                     isinstance(item['format'], str) and item['format'] in SOURCES and label(item['title']) and
                     isinstance(item['images'], list) and len(item['images']) <= 48, 'explicit_tab_mapping_required')
             unit_keys.add(item['key']); fmt = item['format']; target = item['target']
-            limit = MAX_DOCX if fmt == 'docx' else NOTE_LIMIT if target == 'note' else MAX_TEXT
+            require(not typed or (fmt=='txt' and not item['images'] and isinstance(item['target_metadata'],dict)),'typed_txt_required')
+            limit = 32768 if typed else MAX_DOCX if fmt == 'docx' else NOTE_LIMIT if target == 'note' else MAX_TEXT
             path = declare(item['source'], limit, SOURCES[fmt]); require(path not in used_sources, 'duplicate_tab_export')
             used_sources.add(path)
             require(not item['images'] or (target == 'publication-draft' and fmt == 'html'), 'images_require_html_article')
@@ -154,7 +158,8 @@ def selections(metadata, metadata_sha, selection, rows):
                       'document_key':metadata['documentId'], 'tab_key':row['tab_id'],
                       'logical_role':item['logical_role'], 'source_revision':metadata['revisionId']},
                       'target':item['target'], 'title':item['title'], 'format':item['format'],
-                      'source':item['source'], 'images':item['images']})
+                      'source':item['source'], 'images':item['images'],
+                      **({'target_metadata':item['target_metadata']} if item['target'] in TYPED_TARGETS else {})})
     return units, files, by_id
 
 
@@ -243,7 +248,7 @@ def prepare_native(metadata_path, selection_path, source_folder, output):
     selection_raw, selection = read_json(selection_path); rows = inventory(metadata)
     units, declared, by_id = selections(metadata, metadata_sha, selection, rows)
     files = read_exports(source_folder, declared)
-    manifest = json_bytes({'format':FORMAT, 'units':units}); require(len(manifest)<=MAX_MANIFEST, 'export_manifest_size')
+    manifest = json_bytes({'format':FORMAT_V2 if any(unit['target'] in TYPED_TARGETS for unit in units) else FORMAT, 'units':units}); require(len(manifest)<=MAX_MANIFEST, 'export_manifest_size')
     # Fixed ZIP metadata, stored bytes only; same input yields identical package.
     stream = BytesIO()
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED) as archive:

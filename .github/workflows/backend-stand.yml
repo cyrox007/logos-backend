@@ -54,6 +54,7 @@ jobs:
           python -m unittest discover -s tools -p 'test_prepare_private_docx.py' -v
           python -m unittest discover -s tools -p 'test_prepare_private_package.py' -v
           python -m unittest discover -s tools -p 'test_prepare_private_native_tabs.py' -v
+          python -m unittest discover -s tools -p 'test_prepare_private_typed_package.py' -v
       - name: Install Cyrillic PDF fonts and inspection tools
         run: |
           sudo apt-get update -qq

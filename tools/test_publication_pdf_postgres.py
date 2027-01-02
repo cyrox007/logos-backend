@@ -60,6 +60,7 @@ class PdfHTTPContract(TestCase):
             body=f'''<h2>Первый раздел</h2><p>Публичный текст: мѣсто, <strong>жирный</strong>, <em>курсив</em>.<sup><a href="#note-{note}">[*]</a></sup></p>
 <figure><img data-logos-editor-image="{asset}" alt="Подтверждённая иллюстрация"><figcaption>Рис. 1. Контрольный снимок</figcaption></figure>
 <table data-logos-block="table"><thead><tr><th>Название</th><th>Значение</th></tr></thead><tbody><tr><td>Таблица</td><td>Данные</td></tr></tbody></table>
+<figure><figcaption>Параллельная схема</figcaption><p><strong>Общий узел</strong></p><ol data-logos-block="flow-lanes"><li><strong>Левая ветвь</strong><ol data-logos-block="flow-lane"><li><b>↓</b> Шаг альфа</li><li>Шаг бета</li></ol></li><li><strong>Правая ветвь</strong><ol data-logos-block="flow-lane"><li>Шаг гамма</li><li><b>↓</b> Шаг дельта</li></ol></li></ol></figure>
 <p id="note-{note}">Историческая сноска.<br>https://example.test/reference</p>'''
             v1=save_draft(db,pub,expected_version=0,editor_uid=uid,title='Историческое изследованіе',content=body,metadata=meta,cover_asset_id=cover)
             # A different still-private publication referencing a private asset must never be exported.
@@ -79,6 +80,10 @@ class PdfHTTPContract(TestCase):
         self.assertEqual(headers['Content-Type'],'application/pdf');self.assertIn('-v1.pdf',headers['Content-Disposition']);self.assertIn('no-store',headers['Cache-Control']);self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow')
         document=extract(data)
         for value in ('Историческое изследованіе','Автор Иванов','Первый раздел','мѣсто','жирный','курсив','Подтверждённая иллюстрация','Контрольный снимок','Историческая сноска','[1]','Архивный источник','Ф. 1, д. 2, л. 3','Таблица','Данные','Версия 1.',_ORIGIN+'/catalog/materials/'+slug):self.assertIn(value,document)
+        expected_lane=('Общий узел','Левая ветвь','↓ Шаг альфа','Шаг бета','Правая ветвь','Шаг гамма','↓ Шаг дельта')
+        offsets=[document.index(value) for value in expected_lane]
+        self.assertEqual(offsets,sorted(offsets));self.assertEqual(document.count('↓'),2)
+        self.assertNotIn('1. Шаг',document);self.assertNotIn('2. Шаг',document)
         self.assertNotIn('PRIVATE_BODY',document);self.assertNotIn('PRIVATE_IMAGE',document);self.assertNotIn('[*]',document)
         images=subprocess.run(['pdfimages','-list','-'],input=data,capture_output=True,check=True,timeout=10).stdout.decode()
         self.assertEqual(sum(bool(__import__('re').match(r'^\s*\d+\s+\d+\s+image\s',line)) for line in images.splitlines()),2,images)

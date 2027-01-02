@@ -26,6 +26,7 @@ from components import editorial_research_links as research_links
 from components import editorial_methodology as methodology
 from components import editorial_sources_private as evidence
 from components import editorial_research_claims as claims
+from components import editorial_private_search as private_search
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -401,6 +402,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     qr_budget = _LoginBudget()
     login_slots = CapacityLimiter(2)
     upload_slots = CapacityLimiter(2)
+    private_search_slots = CapacityLimiter(2)
 
     def allowed(request, *, same_origin_read=False):
         if request.url.scheme != "https" or request.url.netloc != parts.netloc:
@@ -1142,6 +1144,22 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/research-search")
+    async def search_workshop(request: Request):
+        # POST keeps confidential terms out of access-log URLs. The existing
+        # actor/origin/read checks and bounded JSON body still apply.
+        try:
+            private_search_slots.acquire_nowait()
+        except WouldBlock:
+            return _error(429, "Поиск занят. Попробуйте позже", **{"Retry-After": "2"})
+        try:
+            response=await research_response(request, "read", private_search.search, body=True)
+            response.headers["X-Robots-Tag"]="noindex, nofollow"
+            response.headers["Cross-Origin-Resource-Policy"]="same-origin"
+            return response
+        finally:
+            private_search_slots.release()
 
     @router.get("/researches")
     async def list_research(request: Request):

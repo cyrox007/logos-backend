@@ -118,6 +118,15 @@ jobs:
           wait "$server" || true
           server=""
           python -m uvicorn app:app --no-proxy-headers --host "$SERVER_ADDR" --port "$SERVER_PORT" \
+            --ssl-certfile "$LOGOS_EDITOR_TEST_CERT" --ssl-keyfile "$work/key.pem" >"$LOGOS_EDITOR_TEST_LOG" 2>&1 &
+          server=$!
+          curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
+            --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
+          python -m unittest discover -s tools -p 'test_editor_remember_device_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          kill "$server"
+          wait "$server" || true
+          server=""
+          python -m uvicorn app:app --no-proxy-headers --host "$SERVER_ADDR" --port "$SERVER_PORT" \
             --ssl-certfile "$LOGOS_EDITOR_TEST_CERT" --ssl-keyfile "$work/key.pem" \
             >"$LOGOS_EDITOR_TEST_LOG" 2>&1 &
           server=$!
@@ -221,3 +230,4 @@ jobs:
           sudo apt-get install -y --no-install-recommends postgresql-client-16
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           python -m unittest discover -s tools -p 'test_backup_restore_postgres.py' -v
+          python -m unittest discover -s tools -p 'test_remember_device_migration_postgres.py' -v

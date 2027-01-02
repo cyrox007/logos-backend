@@ -31,6 +31,7 @@ from starlette.requests import ClientDisconnect
 
 from components.auth.editor_sessions import (
     EDITOR_SESSION_LIFETIME,
+    REMEMBERED_SESSION_LIFETIME,
     EditorAccessDenied,
     QR_LIFETIME,
     approve_qr_login,
@@ -110,11 +111,20 @@ def _origin_parts(origin):
     return None
 
 
-def _login(payload):
+def _login(payload, previous_token=None):
     with Database.connect_database(editor=True) as db, db.begin():
         if "access_key" in payload:
-            return login_with_editor_access_key(db, payload["access_key"])
-        return login_with_editor_password(db, payload["login"], payload["password"])
+            token = login_with_editor_access_key(db, payload["access_key"])
+        else:
+            token = login_with_editor_password(db, payload["login"], payload["password"], remember=payload.get("remember", False))
+        # Successful replacement of the cookie retires only that browser's
+        # previous session, never other devices. Failed login leaves it intact.
+        if previous_token:
+            try:
+                revoke_editor_session(db, previous_token)
+            except EditorAccessDenied:
+                pass
+        return token
 
 
 def _qr_operation(func, *args):
@@ -137,8 +147,9 @@ def _new_qr(origin, old_browser, editor_path=DEFAULT_EDITOR_ENTRY, dynamic_entry
             "image": "data:image/svg+xml;base64," + b64encode(svg).decode("ascii")}, secret
 
 
-def _editor_cookie(response, token):
-    response.set_cookie(_COOKIE, token, max_age=int(EDITOR_SESSION_LIFETIME.total_seconds()),
+def _editor_cookie(response, token, *, remember=False):
+    lifetime = REMEMBERED_SESSION_LIFETIME if remember else EDITOR_SESSION_LIFETIME
+    response.set_cookie(_COOKIE, token, max_age=int(lifetime.total_seconds()),
                         path=_COOKIE_PATH, secure=True, httponly=True, samesite="strict")
     return response
 
@@ -410,7 +421,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         from handlers.authorisation.external_editor import attach_management_routes
         attach_management_routes(router, allowed, _COOKIE)
 
-    async def login_response(request, fields, limit):
+    async def login_response(request, fields, limit, *, allow_remember=False):
         if not allowed(request):
             return _error(403, "Вход редактора доступен только на сайте Логоса")
         delay = budget.retry_after(request.client.host if request.client else "")
@@ -419,21 +430,23 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         payload, error = await _read_json(request, limit)
         if error is not None:
             return error
-        if not isinstance(payload, dict) or set(payload) != fields:
+        if (not isinstance(payload, dict)
+                or set(payload) not in ((fields, fields | {"remember"}) if allow_remember else (fields,))
+                or ("remember" in payload and type(payload["remember"]) is not bool)):
             return _error(400, "Укажите логин и пароль или ключ редактора")
         try:
             login_slots.acquire_nowait()
         except WouldBlock:
             return _error(429, "Слишком много попыток. Попробуйте позже", **{"Retry-After": "2"})
         try:
-            token = await run_in_threadpool(_login, payload)
+            token = await run_in_threadpool(_login, payload, request.cookies.get(_COOKIE))
         except EditorAccessDenied:
             return _error(401, "Неверные данные для входа")
         except SQLAlchemyError:
             return _error(503, "Вход редактора временно недоступен")
         finally:
             login_slots.release()
-        return _editor_cookie(Response(status_code=204, headers=_PRIVATE_HEADERS), token)
+        return _editor_cookie(Response(status_code=204, headers=_PRIVATE_HEADERS), token, remember=payload.get("remember", False))
 
     @router.post("/session")
     async def open_session(request: Request):
@@ -441,7 +454,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
 
     @router.post("/session/password")
     async def open_password_session(request: Request):
-        return await login_response(request, {"login", "password"}, 2048)
+        return await login_response(request, {"login", "password"}, 2048, allow_remember=True)
 
     @router.post("/session/qr")
     async def create_qr(request: Request):

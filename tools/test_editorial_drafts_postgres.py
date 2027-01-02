@@ -1038,7 +1038,9 @@ class EditorHTTPContract(TestCase):
         call("GET", 422, path=new_draft + "?view=other", cookie=given_cookie)
         preview_headers, empty_preview = call("GET", 200, path=preview, cookie=given_cookie)
         self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
-        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None})
+        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None,
+            "readability":{"publication_id":fresh["publication_id"],"version":0,"state_version":0,"policy":"v1","target_words":350,"warning_words":500,"review_words":600,
+                "prose_words":0,"visuals":0,"visual_kinds":{},"max_visual_gap":0,"long_paragraphs":0,"requires_review":False,"issues":[]}})
         _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
                          [fresh["publication_id"]])

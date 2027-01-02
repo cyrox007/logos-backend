@@ -1,0 +1,7 @@
+versions/logos_0024_author_notes.py
+versions/logos_0025_research_links.py
+versions/logos_0026_research_methodologies.py
+versions/logos_0027_private_sources.py
+versions/logos_0028_research_claims.py
+versions/logos_0029_note_transfer.py
+versions/logos_ai09_external_grants.py

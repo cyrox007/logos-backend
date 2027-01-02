@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
+from components.flow_lanes import lane_markers
 
 _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 512 * 1024
@@ -141,20 +142,20 @@ def list_editor_drafts(session: Session, *, before: str | None, owner_uid=None):
 
 def list_editor_materials(
     session: Session, *, before: str | None, status: str, category_id: UUID | None = None,
-    publication_id: UUID | None = None, owner_uid: UUID | None = None,
+    publication_id: UUID | None = None, owner_uid: UUID | None = None, direct_scope: bool = False,
 ):
     """Метаданные редакционного списка без текста материалов и персональных данных."""
     if status not in {"all", "draft", "published", "pending", "withdrawn", "archived"}:
         raise ValueError("Некорректный статус материала")
     return _editor_publication_list(
         session, before=before, status=status, extended=True, category_id=category_id,
-        publication_id=publication_id, owner_uid=owner_uid,
+        publication_id=publication_id, owner_uid=owner_uid, direct_scope=direct_scope,
     )
 
 
 def _editor_publication_list(
     session: Session, *, before: str | None, status: str, extended: bool, category_id: UUID | None = None,
-    publication_id: UUID | None = None, owner_uid: UUID | None = None,
+    publication_id: UUID | None = None, owner_uid: UUID | None = None, direct_scope: bool = False,
 ):
     pub, rev = _PUBLICATIONS.c, _REVISIONS.c
     draft = and_(pub.is_published.is_(False), pub.published_version.is_(None), pub.archived_at.is_(None))
@@ -175,12 +176,18 @@ def _editor_publication_list(
             case((public, pub.slug)),
             case((public, CATEGORY.c.slug)), pub.published_version, pub.publication_state_version,
         ]
+        if direct_scope:
+            fields += [pub.draft_category_id]
     q = select(*fields).select_from(source)
     if status == "pending":
         q = q.where(pub.is_published.is_(True), public.is_not(True))
     elif status != "all":
         q = q.where({"draft": draft, "published": public, "withdrawn": withdrawn, "archived": archived}[status])
-    if category_id is not None:
+    if direct_scope:
+        # The editor explorer is a primary-category tree, including the true
+        # uncategorized root. Filter in SQL before cursor/limit and owner ACL.
+        q = q.where(pub.draft_category_id.is_(None) if category_id is None else pub.draft_category_id == category_id)
+    elif category_id is not None:
         q = q.where(or_(pub.draft_category_id == category_id, case((history, rev.editorial_metadata),else_=pub.editorial_metadata).cast(JSONB).contains({'additional_category_ids':[str(category_id)]})))
     if publication_id is not None:
         q = q.where(pub.id == publication_id)
@@ -197,8 +204,10 @@ def _editor_publication_list(
         item = {"publication_id": str(uid), "title": name, "version": version,
                 "updated_at": stamp.astimezone(timezone.utc).isoformat()}
         if extended:
-            state, slug, category_slug, published_version, state_version = metadata
+            state, slug, category_slug, published_version, state_version = metadata[:5]
             item.update(status=state, slug=slug, category_slug=category_slug, published_version=published_version, state_version=state_version)
+            if direct_scope:
+                item["category_id"] = str(metadata[5]) if metadata[5] is not None else None
         items.append(item)
     next_before = None
     if len(rows) > _DRAFT_PAGE_SIZE:
@@ -676,8 +685,9 @@ class _ReadingHtml(HTMLParser):
                       "table", "thead", "tbody", "tr", "th", "td", "figure", "figcaption"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
-    def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None):
+    def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None, lane_positions=frozenset()):
         super().__init__(convert_charrefs=True)
+        self.lane_positions = lane_positions
         self.parts = []
         self.suppressed = []
         self.collect_images = collect_images
@@ -795,6 +805,8 @@ class _ReadingHtml(HTMLParser):
                 self.lists.append((tag, graph))
                 if tag == "ol" and kind == "flow":
                     self.parts.append('<ol data-logos-block="flow" role="list">')
+                elif tag == "ol" and kind in {"flow-lanes", "flow-lane"} and self.getpos() in self.lane_positions:
+                    self.parts.append(f'<ol data-logos-block="{kind}" role="list">')
                 else:
                     self.parts.append(f"<{tag}>")
             elif tag == "li":
@@ -831,7 +843,8 @@ class _ReadingHtml(HTMLParser):
 
 
 def _parse_reading_html(content: str, **options) -> _ReadingHtml:
-    parser = _ReadingHtml(**options)
+    _, lane_positions = lane_markers(content)
+    parser = _ReadingHtml(lane_positions=lane_positions, **options)
     parser.feed(content)
     parser.close()
     return parser

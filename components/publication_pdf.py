@@ -290,9 +290,15 @@ class PdfRenderer:
             for child in node.children:
                 if isinstance(child,Node) and child.tag=='li':
                     index+=1
-                    prefix=f'{index}. ' if tag=='ol' else '• '
+                    lane_kind=node.attrs.get('data-logos-block')
+                    parallel=lane_kind in {'flow-lanes','flow-lane'}
+                    prefix='' if parallel else (f'{index}. ' if tag=='ol' else '• ')
                     plain=[entry for entry in child.children if not isinstance(entry,Node) or entry.tag not in {'ul','ol','table','figure','img'}]
-                    self.paragraph(escape(prefix)+''.join(self.inline(entry) for entry in plain))
+                    # The parallel block carries authored arrows in its text. Do not invent
+                    # numbering or edges; keep labels and their optional descriptions together.
+                    markup=''.join(('<br/>' if parallel and isinstance(entry,Node) and entry.tag=='p' else '')
+                                   + self.inline(entry) for entry in plain)
+                    self.paragraph(escape(prefix)+markup)
                     for entry in child.children:
                         if isinstance(entry,Node) and entry.tag in {'ul','ol','table','figure','img'}:self.flow(entry)
                 else:self.flow(child)

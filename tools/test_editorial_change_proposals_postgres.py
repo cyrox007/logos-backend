@@ -84,10 +84,18 @@ class ChangeProposals(TestCase):
         decision={'uid':str(uuid4()),'action':'accept','expected_version':2,'expected_state_version':manual_row['state_version']}
         decision_path=proposals+'/'+second['id']+'/decision'
         call('POST',decision_path,409,decision,account=1,actor=str(users[0]))
+        # Real other admin changes publication lifecycle without changing text version.
+        published_v2=call('POST',draft+'/publish',200,{'expected_version':2,'expected_state_version':manual_row['state_version']},account=1)
+        self.assertEqual(published_v2['version'],2)
+        call('POST',decision_path,409,decision)
+        self.assertEqual(call('GET',draft,200)['content'],manual)
+        current=call('GET',entry,200);self.assertEqual(current['current']['state_version'],published_v2['state_version'])
+        public_manual=call('GET',public,200,account=None)
+        decision={**decision,'uid':str(uuid4()),'expected_state_version':published_v2['state_version']}
         accepted=call('POST',decision_path,200,decision);self.assertEqual(accepted['state'],'accepted');self.assertEqual(accepted['accepted_version'],3);self.assertEqual(accepted['current']['content'],merged)
         self.assertEqual(call('POST',decision_path,200,decision),accepted)
         call('POST',decision_path,409,{**decision,'uid':str(uuid4())})
-        self.assertEqual(call('GET',public,200,account=None),before)
+        self.assertEqual(call('GET',public,200,account=None),public_manual)
         self.assertEqual(call('GET',draft+'/revisions/2',200)['content'],manual)
         later=call('PUT',draft,200,{'expected_version':3,'title':'Статья','content':merged+'<p>Поздний текст</p>'})
         replay=call('POST',decision_path,200,decision);self.assertEqual(replay['accepted_version'],3);self.assertEqual(replay['current'],later)

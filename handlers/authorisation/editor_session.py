@@ -1453,6 +1453,9 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return JSONResponse({"code":"research_actor_mismatch"},status_code=409,headers=_PRIVATE_HEADERS)
         except DraftConflict as exc:
             return JSONResponse({"code":"draft_version_conflict","current_version":exc.current_version},status_code=409,headers=_PRIVATE_HEADERS)
+        except note_transfer.NoteTransferStateConflict as exc:
+            return JSONResponse({"code":"draft_state_conflict","current_version":exc.current_version,
+                                 "current_state_version":exc.current_state_version,"status":exc.status},status_code=409,headers=_PRIVATE_HEADERS)
         except research.ResearchConflict:
             return _error(409, "Не подтверждён перенос: проверьте состояние черновика")
         except (ValueError,TypeError,RecursionError):

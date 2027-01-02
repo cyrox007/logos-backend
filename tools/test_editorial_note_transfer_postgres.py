@@ -69,10 +69,14 @@ class NoteTransfer(TestCase):
         preview=transfer+'/source?note_id='+note['id']+'&version=1'
         projected=call('GET',preview,200)['text'];self.assertNotIn(private,projected);self.assertIn(fragment,projected)
         start=projected.index(fragment);end=start+len(fragment);offset=body.index('</p>')+4
-        payload={'uid':str(uuid4()),'expected_version':1,'note_id':note['id'],'note_version':1,'start_offset':start,'end_offset':end,'insert_offset':offset,'fragment_sha256':sha256(fragment.encode()).hexdigest()}
+        payload={'uid':str(uuid4()),'expected_version':1,'expected_state_version':0,'note_id':note['id'],'note_version':1,'start_offset':start,'end_offset':end,'insert_offset':offset,'fragment_sha256':sha256(fragment.encode()).hexdigest()}
         call('GET',preview,404,account=1);call('GET',preview,409,account=1,actor=str(users[0]));call('GET',preview,422,actor=None)
         call('POST',transfer,401,payload,account=None);call('POST',transfer,409,payload,account=1,actor=str(users[0]));call('POST',transfer,403,payload,origin_header='https://invalid.test')
         call('POST','/api/editor/drafts/'+str(otherpub)+'/note-transfer',404,payload)
+        rejected=call('POST',transfer,409,payload)
+        self.assertEqual((rejected['code'],rejected['current_version'],rejected['current_state_version']),('draft_state_conflict',1,1))
+        with engine.connect() as c:self.assertEqual(c.scalar(text('SELECT count(*) FROM note_transfer_events WHERE publication_id=:id'),{'id':pubid}),0)
+        payload['expected_state_version']=1
         call('POST',transfer,404,{**payload,'note_id':foreign['id']});call('POST',transfer,422,{**payload,'fragment_sha256':'0'*64});call('POST',transfer,422,{**payload,'insert_offset':2})
         first=call('POST',transfer,200,payload);expected=body[:offset]+'<p>Фрагмент 🧪 &amp; &lt;точно&gt;</p>'+body[offset:]
         self.assertEqual(first['draft']['content'],expected);self.assertEqual(first['receipt']['note_version'],1)
@@ -80,6 +84,12 @@ class NoteTransfer(TestCase):
         self.assertEqual(call('GET',public,200,account=None),before)
         self.assertEqual(call('GET',notes+'/'+note['id']+'/history/1',200),original)
         with engine.connect() as c:self.assertEqual(c.scalar(text('SELECT count(*) FROM note_transfer_events WHERE publication_id=:id'),{'id':pubid}),1)
+        archived=call('POST',draft+'/lifecycle',200,{'operation':'archive','expected_version':2,'expected_state_version':1},account=1)
+        self.assertEqual((archived['version'],archived['state_version'],archived['status']),(2,2,'archived'))
+        after_archive=call('POST',transfer,200,payload)
+        self.assertEqual(after_archive['receipt'],first['receipt']);self.assertIsNone(after_archive['draft']);self.assertEqual((after_archive['current_version'],after_archive['current_state_version'],after_archive['current_status']),(2,2,'archived'))
+        conflict=call('POST',transfer,409,{**payload,'uid':str(uuid4()),'expected_version':2,'expected_state_version':2});self.assertEqual(conflict['code'],'draft_state_conflict')
+        call('POST',draft+'/lifecycle',200,{'operation':'unarchive','expected_version':2,'expected_state_version':2},account=1)
         call('PUT',draft,200,{'expected_version':2,'title':'Fixture article','content':expected+'<p>Later draft</p>'})
         replay=call('POST',transfer,200,payload);self.assertEqual(replay['receipt'],first['receipt']);self.assertEqual(replay['current_version'],3);self.assertIsNone(replay['draft'])
         call('POST',transfer,409,{**payload,'uid':str(uuid4())})

@@ -13,6 +13,7 @@ from sqlalchemy import text
 from components.editorial_drafts import (_ReadingHtml, _creation_uid, _draft_content,
     _draft_title, _publication_slug, _required_category, create_initial_draft,
     _flow_edges)
+from components.flow_lanes import lane_markers
 from components.editorial_media import (MAX_IMAGE_BYTES, MAX_LIBRARY_BYTES,
     media_reference_guard, prepare_editor_image, store_editor_image, private_media_bytes)
 
@@ -49,6 +50,8 @@ class _ImportSource(HTMLParser):
         self.feed(source)
         self.close()
         _require(not self.stack and all(target in self.ids for target in self.references))
+        seen, valid = lane_markers(source)
+        _require(seen == valid)
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -82,7 +85,7 @@ class _ImportSource(HTMLParser):
                          and _ReadingHtml._citation_href(values.get('href'))
                          and (name != 'rel' or value == 'noopener noreferrer'))
             elif name == 'data-logos-block':
-                _require((tag, value) in {('table','table'),('blockquote','callout'),('ol','flow'),('ol','flow-graph')})
+                _require((tag, value) in {('table','table'),('blockquote','callout'),('ol','flow'),('ol','flow-graph'),('ol','flow-lanes'),('ol','flow-lane')})
             elif name == 'data-logos-edges':
                 _require(tag == 'ol' and values.get('data-logos-block') == 'flow-graph' and _flow_edges(value))
             else:

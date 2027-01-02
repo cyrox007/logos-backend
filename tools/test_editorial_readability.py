@@ -61,3 +61,109 @@ class ReadabilityTests(unittest.TestCase):
         with patch('components.editorial_media.available_editor_images',return_value={uid}):
             report,_=analyze_draft(None,current)
         self.assertEqual(1,report['visuals']);self.assertFalse(report['requires_review'])
+
+    def test_real_converter_note_fixtures_and_broken_reciprocity(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from components.editorial_drafts import render_reading_html
+        fixtures=Path(__file__).parent/'fixtures'/'readability'
+        exact={
+            'markdown':('ad349c506bd5e4e344547d48b920177bcfaa502f017595165b25039da6b66eb8','md-note-1','md-ref-1','md-ref-2'),
+            'docx':('200c07c735acdb8c078591c7ddb0feaa7f160166acf01007fcbf31b63291a997','docx-note-1','docx-block-1','docx-block-2'),
+        }
+        def analyze(html):
+            current=SimpleNamespace(publication_id=uuid4(),version=5,state_version=2,content=html)
+            return analyze_draft(None,current)
+        for format,(digest,note,ref1,ref2) in exact.items():
+            with self.subTest(format=format):
+                data=(fixtures/(format+'.html')).read_bytes();self.assertEqual(sha256(data).hexdigest(),digest)
+                html=data.decode()
+                report,preview=analyze(html)
+                self.assertEqual((490,490,0,False),(report['prose_words'],report['max_visual_gap'],report['visuals'],report['requires_review']))
+                self.assertFalse(any(i['code']=='visual_gap' for i in report['issues']))
+                self.assertIn('id="logos-section-'+note+'"',preview)
+                self.assertEqual(preview.count('href="#logos-section-'+note+'"'),2)
+                self.assertIn('href="#logos-section-'+ref1+'"',preview)
+                self.assertIn('href="#logos-section-'+ref2+'"',preview)
+                # Readability annotates only the private view; the original
+                # canonical note text and both return links remain intact.
+                self.assertNotIn('data-logos-readability',render_reading_html(html))
+                for broken in (
+                    html.replace(f'<a href="#{ref2}">↩</a>',''),
+                    html.replace(f'<a href="#{ref2}">↩</a>','<a href="#unknown">↩</a>'),
+                    html.replace(f'id="{ref1}"','id="ordinary-heading"'),
+                    html.replace(f'<a href="#{note}">[1]</a>',f'<a href="#{note}">[2]</a>'),
+                    html.replace(f'<sup><a href="#{note}">[1]</a></sup>',f'<a href="#{note}">[1]</a>'),
+                ):
+                    bad,_=analyze(broken)
+                    self.assertGreaterEqual(bad['prose_words'],610)
+                    self.assertTrue(bad['requires_review'])
+
+    def test_legacy_numbered_notes_require_real_blocks_and_return_arrows(self):
+        before='<p id="ref-1">'+' '.join(['слово']*245)+' <a href="#note-1">[1]</a></p>'
+        second='<p id="ref-1-2">'+' '.join(['слово']*245)+' <sup><a href="#note-1">[1]</a></sup></p>'
+        definition='<ol><li id="note-1">'+' '.join(['примечание']*120)+' <a href="#ref-1">↩</a> <a href="#ref-1-2">↩</a></li></ol>'
+        def analyze(source):
+            return analyze_draft(None,SimpleNamespace(publication_id=uuid4(),version=1,state_version=0,content=source))[0]
+        valid=analyze(before+second+definition)
+        self.assertEqual((490,490,False),(valid['prose_words'],valid['max_visual_gap'],valid['requires_review']))
+        for suffix in (
+            definition.replace('<a href="#ref-1-2">↩</a>',''),
+            definition.replace('<a href="#ref-1">↩</a>','<a href="#ref-1">Обычная ссылка</a>'),
+            definition.replace('id="note-1"','id="note-2"'),
+            definition.replace('<ol>','<ul>').replace('</ol>','</ul>'),
+            definition.replace('<ol><li','<ol data-logos-block="flow"><li'),
+            '<p id="note-1">'+' '.join(['библиография']*120)+'</p>',
+            '<ol><li id="note-1">'+' '.join(['библиография']*120)+'</li></ol>',
+        ):
+            bad=analyze(before+second+suffix)
+            self.assertGreaterEqual(bad['prose_words'],610)
+            self.assertTrue(bad['requires_review'])
+        # Unlinked bibliography is prose, not excluded because its IDs happen
+        # to resemble a note. Empty definitions don't remove reference marks.
+        ordinary=analyze(prose(490)+'<h2>Библиография</h2><ol><li id="note-1">'+' '.join(['источник']*120)+'</li></ol>')
+        self.assertEqual(611,ordinary['prose_words']);self.assertTrue(ordinary['requires_review'])
+        empty=analyze(before+second+'<ol><li id="note-1"><a href="#ref-1">↩</a><a href="#ref-1-2">↩</a></li></ol>')
+        self.assertEqual(492,empty['prose_words'])
+        duplicate=analyze_html('<p id="ref-1">'+('слово '*490)+'<a href="#note-1">[1]</a></p><p id="ref-1">дубликат</p><ol><li id="note-1">'+('источник '*120)+'<a href="#ref-1">↩</a></li></ol>')[0]
+        self.assertTrue(duplicate['requires_review'])
+
+    def test_validated_parallel_figures_are_one_meaningful_visual_each(self):
+        from tools.parallel_lane_fixture import full_scale_parallel
+        from components.editorial_drafts import render_reading_html
+        def lane(count):
+            return '<figure><figcaption>Схема</figcaption><ol data-logos-block="flow-lanes">'+''.join(
+                '<li><strong>Полоса '+str(i)+'</strong><ol data-logos-block="flow-lane"><li>Начало</li><li><b>↓</b>Конец</li></ol></li>'
+                for i in range(count))+'</ol></figure>'
+        def analyze(source):
+            current=SimpleNamespace(publication_id=uuid4(),version=8,state_version=3,content=source)
+            return analyze_draft(None,current)
+        for count in (2,3):
+            with self.subTest(count=count):
+                source=prose(310)+lane(count)+prose(310)
+                direct,_=analyze_html(source)
+                report,preview=analyze(source)
+                for metrics in (direct,report):
+                    self.assertEqual((620,1,310,False),(metrics['prose_words'],metrics['visuals'],metrics['max_visual_gap'],metrics['requires_review']))
+                    self.assertEqual({'flow_lanes':1},metrics['visual_kinds'])
+                self.assertIn('data-logos-block="flow-lanes" role="list"',preview)
+                self.assertEqual(preview.count('data-logos-block="flow-lane"'),count)
+                self.assertEqual(preview.count('<b>↓</b>'),count)
+                self.assertNotIn('data-logos-readability',render_reading_html(source))
+        for bad in (
+            lane(1),lane(4),lane(2).replace('flow-lane"','other"',1),
+            lane(2).replace('<li>Начало</li>','<li></li>',1),
+            lane(2).replace('<li>Начало</li>','<li>→</li>',1),
+            lane(2).replace('<li>Начало</li>','<li hidden>Начало</li>',1),
+            lane(2).replace('<figcaption>Схема</figcaption>',''),
+            lane(2).replace('<figure>','').replace('</figure>',''),
+        ):
+            with self.subTest(invalid=bad[:100]):
+                report,preview=analyze(prose(310)+bad+prose(310))
+                self.assertEqual(0,report['visuals'])
+                self.assertTrue(report['requires_review'])
+                self.assertNotIn('data-readability-hidden',preview)
+        full=full_scale_parallel()
+        report,preview=analyze(prose(310)+full+prose(310))
+        self.assertEqual((3,310,False),(report['visuals'],report['max_visual_gap'],report['requires_review']))
+        self.assertEqual(21,preview.count('<b>↓</b>'))

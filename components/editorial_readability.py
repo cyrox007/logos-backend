@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import re
+from components.flow_lanes import lane_markers
 
 POLICY = 'v1'
 TARGET = 350
@@ -10,6 +11,13 @@ REVIEW = 600
 LONG_PARAGRAPH = 70
 _WORD = re.compile(r"[^\W_]+(?:[-’'][^\W_]+)*", re.UNICODE)
 _NOTE = re.compile(r'logos-section-note-[a-f0-9]{32}\Z')
+_NUMBERED_NOTE = re.compile(r'(?:logos-section-)?(?:(md|docx)-)?note-([1-9][0-9]{0,5})\Z')
+_REFERENCE_ID = {
+    'md': re.compile(r'(?:logos-section-)?md-ref-[1-9][0-9]{0,5}\Z'),
+    'docx': re.compile(r'(?:logos-section-)?docx-block-[1-9][0-9]{0,5}\Z'),
+    None: re.compile(r'(?:logos-section-)?ref-[1-9][0-9]{0,5}(?:-[1-9][0-9]{0,5}){0,3}\Z'),
+}
+_RETURN_MARKERS = frozenset({'↩', '↩︎', '↩️'})
 _IMAGE = re.compile(r'/api/editor/media/[a-f0-9-]{36}/preview\Z')
 _BLOCKS = frozenset({'p','h2','h3','h4','h5','h6','ol','ul','li','table','tr','th','td','figure','figcaption','blockquote','pre','br'})
 _HEADINGS = frozenset({'h2','h3','h4','h5','h6'})
@@ -47,6 +55,9 @@ class _Tree(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         line, column = self.getpos()
+        keys = [name for name, _ in attrs]
+        if any(keys.count(key) > 1 for key in ('id', 'href', 'data-logos-block')):
+            self.invalid = True
         node = _Node(tag, dict(attrs), offset=self.lines[line-1]+column,
                      opening=self.get_starttag_text(), ordinal=len(self.nodes)+1)
         self.nodes.append(node)
@@ -81,7 +92,7 @@ def _walk(node):
         stack.extend(reversed(item.children))
 
 
-def _text(node):
+def _text(node, omitted=frozenset()):
     # Inline markup does not split a word. Explicit block boundaries do.
     parts = []
     stack = [(node, False)]
@@ -89,6 +100,9 @@ def _text(node):
         item, closing = stack.pop()
         if not isinstance(item, _Node):
             parts.append(item)
+            continue
+        if item.ordinal in omitted:
+            parts.append(' ')
             continue
         if item.tag in _BLOCKS:
             parts.append(' ')
@@ -103,17 +117,88 @@ def _direct(node, tag):
 
 
 def _footnotes(tree):
-    # Match the actual ArticleContent.renderFootnotes contract: only direct
-    # definition paragraphs, exact native IDs, referenced by p/sup/a [*].
-    definitions = {n.attrs.get('id'): n for n in _direct(tree.root,'p') if _NOTE.fullmatch(n.attrs.get('id',''))}
-    referenced = set()
-    for paragraph in (n for n in tree.nodes if n.tag=='p' and n.attrs.get('id') not in definitions):
-        for sup in (n for n in _walk(paragraph) if isinstance(n,_Node) and n.tag=='sup'):
-            for anchor in _direct(sup,'a'):
-                href = anchor.attrs.get('href','')
-                if href.startswith('#') and href[1:] in definitions and _text(anchor)=='[*]':
-                    referenced.add(href[1:])
-    return {definitions[key].ordinal for key in referenced}
+    """Recognize only notes actually linked in the canonical reading markup.
+
+    The native editor uses a top-level UUID note paragraph and p/sup/a [*];
+    its reader builds return links. Markdown and DOCX converters, as well as
+    the archived numbered-note form, have root ordered-list definitions and
+    reciprocal fragment links to identified reference blocks. A note-like
+    prefix, ordinary cross-reference or bibliography list alone proves nothing.
+    """
+    parents = {}
+    anchors = {}
+    duplicate_ids = set()
+    for node in [tree.root, *tree.nodes]:
+        for child in node.children:
+            if isinstance(child, _Node):
+                parents[child.ordinal] = node
+        ident = node.attrs.get('id')
+        if ident:
+            if ident in anchors:
+                duplicate_ids.add(ident)
+            anchors[ident] = node
+
+    definitions = {}
+    for paragraph in _direct(tree.root, 'p'):
+        ident = paragraph.attrs.get('id', '')
+        if _NOTE.fullmatch(ident) and ident not in duplicate_ids and words(_text(paragraph)):
+            definitions[ident] = (paragraph, 'native', None)
+    for listing in _direct(tree.root, 'ol'):
+        if listing.attrs.get('data-logos-block'):
+            continue
+        for item in _direct(listing, 'li'):
+            ident = item.attrs.get('id', '')
+            match = _NUMBERED_NOTE.fullmatch(ident)
+            if match and ident not in duplicate_ids:
+                definitions[ident] = (item, match.group(1), match.group(2))
+
+    candidate_nodes = {item.ordinal for item, _, _ in definitions.values()}
+    native = set()
+    numbered = {}
+    for anchor in (node for node in tree.nodes if node.tag == 'a'):
+        href = anchor.attrs.get('href', '')
+        if not href.startswith('#') or href[1:] not in definitions:
+            continue
+        ident = href[1:]
+        definition, kind, number = definitions[ident]
+        parent = parents.get(anchor.ordinal)
+        sup = parent is not None and parent.tag == 'sup'
+        lineage = []
+        while parent is not None and parent.tag != 'root':
+            lineage.append(parent)
+            parent = parents.get(parent.ordinal)
+        if any(node.ordinal in candidate_nodes for node in lineage):
+            continue
+        if kind == 'native':
+            if sup and _text(anchor) == '[*]' and any(node.tag == 'p' for node in lineage):
+                native.add(definition.ordinal)
+            continue
+        if _text(anchor) != '[' + number + ']' or (kind in {'md', 'docx'} and not sup):
+            continue
+        reference = next((node for node in lineage
+                          if node.tag in _HEADINGS | {'p', 'li'}
+                          and _REFERENCE_ID[kind].fullmatch(node.attrs.get('id', ''))
+                          and node.attrs['id'] not in duplicate_ids), None)
+        if reference is None or reference.ordinal >= definition.ordinal:
+            continue
+        numbered.setdefault(ident, []).append((reference.attrs['id'], anchor.ordinal))
+
+    excluded = set(native)
+    markers = set()
+    for ident, refs in numbered.items():
+        definition, _, _ = definitions[ident]
+        backlinks = [node for node in _walk(definition)
+                     if isinstance(node, _Node) and node.tag == 'a'
+                     and _text(node) in _RETURN_MARKERS]
+        targets = {node.attrs.get('href', '') for node in backlinks}
+        wanted = {'#' + ref for ref, _ in refs}
+        # Every return arrow must go to a real reference block and every such
+        # block must be linked back. Repeated markers in one block are valid.
+        if targets != wanted or not words(_text(definition, {node.ordinal for node in backlinks})):
+            continue
+        excluded.add(definition.ordinal)
+        markers.update(marker for _, marker in refs)
+    return excluded, markers
 
 
 def _meaningful_image_label(value):
@@ -121,10 +206,22 @@ def _meaningful_image_label(value):
     return words(value)>0 and value not in _GENERIC_IMAGE_TEXT and not re.fullmatch(r'\S+\.(png|jpe?g|webp|gif|svg)',value)
 
 
-def _visual(node):
+def _visual(node, lane_offsets):
     if node.attrs.get('data-readability-hidden')=='true':
         return None, []
     nested = [n for n in _walk(node) if isinstance(n,_Node)]
+    if node.tag == 'figure':
+        # The existing lane validator alone establishes the allowed structure.
+        # Readability additionally needs real lexical content in every step;
+        # decorative punctuation, hidden marks and empty labels get no credit.
+        lanes = [outer for outer in _direct(node, 'ol') if
+                 outer.attrs.get('data-logos-block') == 'flow-lanes' and outer.offset in lane_offsets]
+        if len(lanes) == 1 and not any(n.attrs.get('data-readability-hidden') == 'true' for n in nested):
+            steps = [step for lane in _direct(lanes[0], 'li')
+                     for inner in _direct(lane, 'ol') if inner.offset in lane_offsets
+                     for step in _direct(inner, 'li')]
+            if steps and all(words(_text(step)) for step in steps):
+                return 'flow_lanes', []
     if node.tag in ('figure','img'):
         images=[n for n in nested if n.tag=='img' and _IMAGE.fullmatch(n.attrs.get('src','')) and n.attrs.get('data-readability-hidden')!='true']
         captions=[n for n in _direct(node,'figcaption') if words(_text(n))]
@@ -159,7 +256,9 @@ def _visual(node):
 def analyze_html(html):
     """Return metrics + annotated private preview only. Never return author HTML publicly."""
     tree=_Tree(html)
-    excluded=_footnotes(tree) if not tree.invalid else set()
+    excluded, note_markers = _footnotes(tree) if not tree.invalid else (set(), set())
+    _, valid_lanes = lane_markers(html) if not tree.invalid else (set(), set())
+    lane_offsets = {tree.lines[line-1] + column for line, column in valid_lanes}
     prose=0;visuals=0;largest=0;interval=0;interval_from=1;interval_target=None
     heading='';heading_anchor=None;gap_heading='';gap_anchor=None;problems=[];markers={};visual_kinds={};long_paragraphs=0
     def located(node):
@@ -196,18 +295,18 @@ def analyze_html(html):
         node,parent,hidden=stack.pop()
         if not isinstance(node,_Node):
             add_text(node,parent);continue
-        if node.ordinal in excluded:continue
+        if node.ordinal in excluded or node.ordinal in note_markers:continue
         hidden=hidden or node.attrs.get('data-readability-hidden')=='true'
         if node.tag in _HEADINGS:
-            heading=_text(node).strip()[:160];heading_anchor=node.attrs.get('id');add_text(_text(node),node);continue
-        kind,notices=_visual(node) if node.tag in _VISUALS and not tree.invalid and not hidden and not (node.tag=='img' and parent is not None and parent.tag=='figure') else (None,[])
+            heading=_text(node, note_markers).strip()[:160];heading_anchor=node.attrs.get('id');add_text(_text(node, note_markers),node);continue
+        kind,notices=_visual(node, lane_offsets) if node.tag in _VISUALS and not tree.invalid and not hidden and not (node.tag=='img' and parent is not None and parent.tag=='figure') else (None,[])
         for notice in notices:issue(notice,'warning',node)
         if kind:
             finish_gap();visuals+=1;visual_kinds[kind]=visual_kinds.get(kind,0)+1;continue
         if node.tag=='p' and not any(isinstance(n,_Node) and n.tag in _VISUALS for n in _walk(node) if n is not node):
-            add_text(_text(node),node);continue
+            add_text(_text(node, note_markers),node);continue
         if node.tag not in _VISUALS and node.tag not in _BLOCKS and not any(isinstance(n,_Node) and n.tag in _BLOCKS|_VISUALS for n in _walk(node) if n is not node):
-            add_text(_text(node),parent or node);continue
+            add_text(_text(node, note_markers),parent or node);continue
         stack.extend((child,node,hidden) for child in reversed(node.children))
     finish_gap()
     if tree.invalid:issue('malformed_html','review',None)
@@ -238,19 +337,22 @@ def analyze_draft(session, current):
     first=_parse_reading_html(current.content, collect_images=True)
     available=available_editor_images(session,first.image_ids) if first.image_ids else frozenset()
 
+    lane_positions = first.lane_positions
+
     class AnalysisReadingHtml(_ReadingHtml):
         def __init__(self):
-            super().__init__(collect_images=True,available_images=available)
+            super().__init__(collect_images=True,available_images=available,lane_positions=lane_positions)
             self.raw_stack=[];self.hidden_starts=[];self.tainted=False
 
         def handle_starttag(self,tag,attrs):
             values=dict(attrs)
             parent_hidden=self.raw_stack[-1][1] if self.raw_stack else False
+            inside_lane=(self.raw_stack[-1][2] if self.raw_stack else False) or self.getpos() in lane_positions
             hidden=parent_hidden or 'hidden' in values or (values.get('aria-hidden') or '').lower()=='true' or bool(re.search(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b',(values.get('style') or ''),re.I))
-            if tag not in _VOID:self.raw_stack.append((tag,hidden))
+            if tag not in _VOID:self.raw_stack.append((tag,hidden,inside_lane))
             before=len(self.parts)
             super().handle_starttag(tag,attrs)
-            if tag in _VISUALS and (hidden or self.tainted) and len(self.parts)>before:
+            if (tag in _VISUALS or inside_lane) and (hidden or self.tainted) and len(self.parts)>before:
                 self.hidden_starts.append(before)
 
         def handle_endtag(self,tag):

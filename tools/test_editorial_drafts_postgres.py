@@ -53,6 +53,66 @@ class FlowReadingContract(TestCase):
         self.assertNotIn("data-logos-edges", render_reading_html(_GRAPH.removesuffix("</ol>")))
 
 
+_LANES = ('<figure><figcaption>Синтетические пути</figcaption><p><strong>Общий узел</strong></p>'
+          '<ol data-logos-block="flow-lanes"><li><strong>Север</strong><ol data-logos-block="flow-lane">'
+          '<li><b>↓</b> <strong>Альфа</strong><p>Описание</p></li><li>Бета</li></ol></li>'
+          '<li><ol data-logos-block="flow-lane"><li><b>↓</b> Гамма</li></ol></li></ol></figure>')
+
+
+class ParallelLaneReadingContract(TestCase):
+    def test_explicit_lanes_preserve_text_and_passive_markers(self):
+        from components.editorial_article_import import _ImportSource
+        expected = _LANES.replace('data-logos-block="flow-lanes"', 'data-logos-block="flow-lanes" role="list"').replace('data-logos-block="flow-lane"', 'data-logos-block="flow-lane" role="list"')
+        self.assertEqual(render_reading_html(_LANES), expected)
+        self.assertEqual(render_draft_html(None, _LANES), expected)
+        self.assertEqual(_ImportSource(_LANES).mapped({}), _LANES)
+        self.assertEqual(expected.count('↓'), 2)
+        third = '<li><strong>Восток</strong><ol data-logos-block="flow-lane"><li>Дельта</li></ol></li>'
+        three = _LANES.removesuffix('</ol></figure>') + third + '</ol></figure>'
+        rendered = render_reading_html(three)
+        self.assertEqual(rendered.count('data-logos-block="flow-lane" role="list"'), 3)
+        self.assertEqual(rendered.count('↓'), 2)
+        self.assertEqual(_ImportSource(three).mapped({}), three)
+
+    def test_full_scale_synthetic_parallel_cells_and_literal_arrows(self):
+        from tools.parallel_lane_fixture import full_scale_parallel
+        from components.editorial_article_import import _ImportSource
+        raw = full_scale_parallel()
+        expected = full_scale_parallel(role=True)
+        self.assertEqual(raw.count('↓'), 21)
+        self.assertEqual(raw.count('<strong>Узел '), 35)
+        self.assertEqual(raw.count('<strong>Общий контроль '), 1)
+        self.assertEqual(render_reading_html(raw), expected)
+        self.assertEqual(render_draft_html(None, raw), expected)
+        self.assertEqual(_ImportSource(raw).mapped({}), raw)
+
+    def test_invalid_structure_falls_back_and_strict_import_rejects(self):
+        from components.editorial_article_import import _ImportSource, ImportError
+        malformed = [
+            _LANES.replace('<figure>', '<blockquote>').replace('</figure>', '</blockquote>'),
+            _LANES.replace('</figcaption>', '</figcaption><p>Лишний верх</p>'),
+            _LANES.replace('</ol></figure>', '</ol><p>Лишний нижний блок</p></figure>'),
+            _LANES.replace('<b>↓</b>', '<b>Текст вместо стрелки</b>', 1),
+            _LANES.replace('<li><ol data-logos-block="flow-lane"><li><b>↓</b> Гамма</li></ol></li>', ''),
+            _LANES.replace('<li>Бета</li>', '<li>Бета</li>' * 13),
+            _LANES.replace('<li>Бета</li>', '<li><ul><li>Бета</li></ul></li>'),
+            _LANES.replace('data-logos-block="flow-lanes"', 'data-logos-block="flow-lanes" data-logos-block="flow"'),
+            _LANES.replace('data-logos-block="flow-lane"', 'data-logos-block="flow-graph"', 1),
+            _LANES.replace('<li>Бета</li>', '<li><b>↓</b></li>'),
+            '<ol data-logos-block="flow-lane"><li>Скрытый путь</li></ol>',
+            _LANES.replace('Описание', '<svg><script>alert(1)</script></svg>'),
+        ]
+        for raw in malformed:
+            with self.subTest(raw=raw[:90]):
+                rendered = render_reading_html(raw)
+                self.assertNotIn('data-logos-block="flow-lanes"', rendered)
+                self.assertNotIn('data-logos-block="flow-lane"', rendered)
+                self.assertNotIn('alert(1)', rendered)
+                with self.assertRaises(ImportError):
+                    _ImportSource(raw)
+
+
+
 
 class CitationReadingContract(TestCase):
     def test_footnote_call_and_return_share_existing_heading_fragment_rules(self):

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from components.auth.editor_sessions import issue_after_verified_login
 from components.editorial_markdown import convert_markdown
 
@@ -28,6 +29,8 @@ class ArticleOrigins(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
         self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
+        script=ScriptDirectory.from_config(Config('alembic.ini'));head=script.get_current_head()
+        self.assertIn('logos_0034_article_import_origin',[r.revision for r in script.iterate_revisions(head,'base')])
         owners=[uuid4() for _ in range(3)];prefix='m1352-'+uuid4().hex[:12];category=None
         with Session(engine) as db,db.begin():
             tokens=[]
@@ -112,7 +115,7 @@ class ArticleOrigins(TestCase):
         # Pending source quota/reservation is private; migration must not
         # silently remove the pending feature while these bytes exist.
         with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0033_markdown_notes')
-        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0034_article_import_origin')
+        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
         self.assertEqual(counts(),(initial[0],initial[1],initial[2],initial[3]+1))
         self.assertEqual(call('POST',route,200,value),state)
         entry=route+'/'+uid
@@ -195,7 +198,7 @@ class ArticleOrigins(TestCase):
         self.assertEqual(counts(),(prior[0],prior[1],prior[2],prior[3]-1));self.assertEqual(plan(cancelled)['state'],'new')
         with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0033_markdown_notes')
         with engine.connect() as conn:
-            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0034_article_import_origin')
+            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
             self.assertEqual(conn.scalar(text('SELECT count(*) FROM research_article_import_origins WHERE owner_uid=:id'),{'id':owners[0]}),3)
             self.assertEqual(conn.scalar(text('SELECT count(*) FROM publications WHERE slug LIKE :prefix AND is_published'),{'prefix':prefix+'-%'}),0)
         # Synthetic durable quota fixtures with actual valid v1 links and
@@ -285,7 +288,7 @@ class ArticleOrigins(TestCase):
                         with clone.connect() as c,engine.connect() as actual:
                             sql=text('SELECT to_jsonb(o)::text FROM research_article_import_origins o WHERE owner_uid=:owner ORDER BY publication_id')
                             self.assertEqual(c.execute(sql,{'owner':owners[0]}).scalars().all(),actual.execute(sql,{'owner':owners[0]}).scalars().all())
-                            self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),'logos_0034_article_import_origin')
+                            self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),head)
                     finally:clone.dispose()
                 finally:
                     with admin.connect() as c:c.exec_driver_sql('DROP DATABASE '+restored+' WITH (FORCE)')

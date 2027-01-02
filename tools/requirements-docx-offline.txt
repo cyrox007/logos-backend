@@ -1,2 +1,2 @@
-# Offline preparer only; not a production dependency.
+# Same pinned XML parser for independent offline preparer.
 defusedxml==0.7.1

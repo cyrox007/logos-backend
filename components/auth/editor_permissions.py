@@ -4,7 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
-from components.auth.editor_sessions import resolve_editor, EditorAccessDenied
+from components.auth.editor_sessions import resolve_editor, resolve_editor_idle, renew_editor_idle, EditorAccessDenied
 
 
 class EditorPermissionDenied(PermissionError):
@@ -42,7 +42,10 @@ def require_editor_permission(session, token, action=None, publication_id=None):
     role = session.scalar(text(
         "SELECT editor_role FROM editor_grants WHERE user_uid=:uid AND NOT blocked FOR UPDATE"
     ), {"uid": uid})
-    if role not in PERMISSIONS or resolve_editor(session, token) != uid:
+    if role not in PERMISSIONS:
+        raise EditorAccessDenied("Нет действующей редакционной сессии")
+    current_uid, idle_due = resolve_editor_idle(session, token)
+    if current_uid != uid:
         raise EditorAccessDenied("Нет действующей редакционной сессии")
     if action is not None and action not in PERMISSIONS[role]:
         raise EditorPermissionDenied("Недостаточно редакционных полномочий")
@@ -55,4 +58,6 @@ def require_editor_permission(session, token, action=None, publication_id=None):
         if owner != uid:
             from components.editorial_drafts import DraftNotFound
             raise DraftNotFound("Материал не найден")
+    if idle_due:
+        renew_editor_idle(session, token, uid)
     return CapabilityContext(uid, role)

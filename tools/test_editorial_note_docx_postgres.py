@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine,text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
@@ -46,6 +47,9 @@ class DocxNote(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
         self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
+        scripts=ScriptDirectory.from_config(Config('alembic.ini'));head=scripts.get_current_head()
+        self.assertIn('logos_0036_note_docx_receipt',[r.revision for r in scripts.walk_revisions()])
+        with engine.connect() as conn:self.assertEqual(conn.scalars(text('SELECT version_num FROM alembic_version')).all(),[head])
         owners=[uuid4() for _ in range(4)];marker='note-docx-'+uuid4().hex;tokens=[]
         with Session(engine) as db,db.begin():
             for uid,role in zip(owners,['author','author','admin','corrector']):
@@ -180,7 +184,7 @@ class DocxNote(TestCase):
             with self.assertRaises(ResearchConflict):_reserve(db,owners[1],None,len(raw))
         with engine.begin() as conn:conn.execute(text('DELETE FROM research_note_import_receipts WHERE id=ANY(:ids)'),{'ids':fillers})
         with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0035_article_docx_origin')
-        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0036_note_docx_receipt')
+        with engine.connect() as conn:self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
         if os.environ.get('LOGOS_TEST_BACKUP_RESTORE')=='1':
             restored='logos_note_docx_'+uuid4().hex+'_test';admin=create_engine(target.set(database='postgres'),isolation_level='AUTOCOMMIT')
             env={**os.environ,'PGPASSWORD':target.password or ''};args=['-h',target.host,'-p',str(target.port),'-U',target.username]
@@ -195,7 +199,7 @@ class DocxNote(TestCase):
                             actual=conn.execute(text('SELECT original,docx_native_manifest,conversion_manifest FROM research_note_import_receipts WHERE id=:id'),{'id':receipt['receipt_id']}).mappings().one()
                             self.assertEqual(bytes(actual['original']),raw);self.assertEqual(actual['docx_native_manifest'],manifest)
                             self.assertEqual(actual['conversion_manifest'],saved['conversion_manifest'])
-                            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),'logos_0036_note_docx_receipt')
+                            self.assertEqual(conn.scalar(text('SELECT version_num FROM alembic_version')),head)
                     finally:clone.dispose()
                 finally:
                     with admin.connect() as conn:conn.exec_driver_sql('DROP DATABASE '+restored+' WITH (FORCE)')

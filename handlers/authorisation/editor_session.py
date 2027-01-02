@@ -29,6 +29,7 @@ from components import editorial_sources_private as evidence
 from components import editorial_research_claims as claims
 from components import editorial_private_search as private_search
 from components import editorial_note_import as note_import
+from components import editorial_research_import as registry_import
 from components.editorial_markdown import MarkdownDiagnostic
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
@@ -167,14 +168,24 @@ async def _read_body(request, limit, *, timeout=3):
         return None, _error(400, "Не удалось прочитать запрос")
 
 
-async def _read_json(request, limit, *, legacy_limit=None):
+async def _read_json(request, limit, *, legacy_limit=None, strict=False):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         return None, _error(415, "Ожидается JSON")
     body, error = await _read_body(request, limit)
     if error is not None:
         return None, error
     try:
-        payload = json.loads(body)
+        if strict:
+            def unique_object(pairs):
+                result={}
+                for name,value in pairs:
+                    if name in result:raise ValueError()
+                    result[name]=value
+                return result
+            def invalid_constant(_):raise ValueError()
+            payload=json.loads(body.decode('utf-8'),object_pairs_hook=unique_object,parse_constant=invalid_constant)
+        else:
+            payload = json.loads(body)
     except (ValueError, RecursionError):
         if legacy_limit is not None and len(body) > legacy_limit:
             return None, _error(413, "Слишком большой запрос")
@@ -1139,8 +1150,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
 
     def _research_operation(token, expected_actor, permission, operation, *args):
         with Database.connect_database(editor=True) as db, db.begin():
-            context = require_editor_permission(db, token, "create" if permission=="note-docx-create" else permission)
-            if permission=="note-docx-create" and not {"read","create","write"}<=set(context.permissions):
+            context = require_editor_permission(db, token, "create" if permission in ("note-docx-create","registry-import-create") else permission)
+            if permission in ("note-docx-create","registry-import-create") and not {"read","create","write"}<=set(context.permissions):
                 raise EditorPermissionDenied()
             if context.uid != expected_actor:
                 raise research.ResearchActorMismatch()
@@ -1222,7 +1233,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 return JSONResponse(result,headers=_PRIVATE_HEADERS)
             if body:
                 await run_in_threadpool(_research_operation, token, actor, permission, lambda db, owner: None)
-                payload, error = await _read_json(request, 300 * 1024)
+                payload, error = await _read_json(request, 128 * 1024 if body=="registry-import" else 300 * 1024,strict=body=="registry-import")
                 if error is not None:
                     return error
                 args = (*args, payload)
@@ -1253,10 +1264,33 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             from urllib.parse import quote
             name,data=result
             return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
-        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create,note_import.commit):
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create,note_import.commit,registry_import.commit):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/research-imports/preview")
+    async def preview_registry_import(request: Request):
+        return await research_response(request,"registry-import-create",registry_import.preview,body="registry-import")
+
+    @router.post("/research-imports/commit")
+    async def commit_registry_import(request: Request):
+        return await research_response(request,"registry-import-create",registry_import.commit,body="registry-import")
+
+    @router.get("/research-imports")
+    async def registry_import_receipts(request: Request):
+        return await research_response(request,"read",registry_import.list_receipts,query=True)
+
+    @router.get("/research-imports/{uid}")
+    async def registry_import_receipt(request: Request,uid: str):
+        return await research_response(request,"read",registry_import.get_receipt,uid)
+
+    @router.get("/research-imports/{uid}/original")
+    async def registry_import_original(request: Request,uid: str):
+        response=await research_response(request,"read",registry_import.original,uid)
+        response.headers["X-Robots-Tag"]="noindex, nofollow"
+        response.headers["Cross-Origin-Resource-Policy"]="same-origin"
+        return response
 
     @router.post("/note-imports/docx-preview")
     async def preview_note_import_docx(request: Request):

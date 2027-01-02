@@ -515,6 +515,7 @@ def save_draft(
 def publish_draft(
     session: Session, publication_id: UUID, *, expected_version: int, editor_token: str,
     include_images: bool = False, expected_state_version: int | None = None,
+    readability_reason=None,
 ) -> Draft:
     """Опубликовать только просмотренную версию; транзакция принадлежит вызывающему коду."""
     from components.auth.editor_permissions import require_editor_permission
@@ -534,19 +535,42 @@ def publish_draft(
     if current.status == "published" and current.published_version == current.version:
         require_editor_permission(session, editor_token, "publish", publication_id)
         return current
-    from components.editorial_workflow import before_direct_publish, after_direct_publish
+    from components.editorial_workflow import before_direct_publish, after_direct_publish, reviewed_readability, record_readability, _permission
+    from components.editorial_readability import analyze_draft, ReadabilityReviewRequired, review_reason
+    from components.auth.editor_permissions import EditorPermissionDenied
+    reason=review_reason(readability_reason)
     row = before_direct_publish(session, current, include_images)
+    report,_=analyze_draft(session,current)
+    reviewed=False
+    if report['requires_review']:
+        if reason:
+            # Same transaction and exact locked draft. If publication fails,
+            # the explicit acknowledgement is also rolled back.
+            row=record_readability(session,current,row,actor.uid,reason,status='published')
+            reviewed=True
+        elif reviewed_readability(session,current,row):
+            try:
+                _permission(session,row['approved_by'],'review')
+                reviewed=True
+            except EditorPermissionDenied:
+                pass
+        if not reviewed:raise ReadabilityReviewRequired(report)
     result = _publish_locked(session, current, include_images=include_images,
-        revalidate=lambda: require_editor_permission(session, editor_token, "publish", publication_id))
+        revalidate=lambda: require_editor_permission(session, editor_token, "publish", publication_id),
+        readability_reviewed=reviewed,readability_report=report)
     after_direct_publish(session, current, row, actor.uid)
     return result
 
 
-def _publish_locked(session, current, *, include_images, revalidate):
+def _publish_locked(session, current, *, include_images, revalidate, readability_reviewed=False, readability_report=None):
     """One publication implementation; caller holds the publication row lock and checks authorization."""
     publication_id = current.publication_id
     if not current.title.strip() or not current.content.strip():
         raise ValueError("Для публикации нужны название и текст")
+
+    from components.editorial_readability import analyze_draft, ReadabilityReviewRequired
+    report=readability_report if readability_report is not None else analyze_draft(session,current)[0]
+    if report['requires_review'] and readability_reviewed is not True:raise ReadabilityReviewRequired(report)
 
     image_ids = _draft_image_ids(current.content)
     if current.cover_asset_id is not None:

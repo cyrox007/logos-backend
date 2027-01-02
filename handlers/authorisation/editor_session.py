@@ -46,7 +46,7 @@ from components.auth.editor_sessions import (
 from components.editorial_drafts import (
     CategoryLimitReached, CategorySlugTaken, DraftCategoryInvalid, DraftConflict, DraftCreationAbsent, DraftCreationConflict, DraftImageInvalid, DraftNotFound, PrivateDraftImages,
     PublicationSlugTaken, create_draft, create_initial_draft, verify_initial_draft, create_editor_category, list_draft_revisions,
-    list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, render_draft_html, save_draft,
+    list_editor_drafts, list_editor_materials, publish_draft, read_draft, read_draft_revision, save_draft,
     publication_lifecycle, list_published_revisions,
 )
 from components.editorial_media import (
@@ -55,6 +55,7 @@ from components.editorial_media import (
 )
 from components.editorial_metadata import MAX_METADATA_BYTES, REGISTRIES, RegistryConflict, list_registry, write_registry
 from components.editorial_workflow import WorkflowConflict, read_workflow, change_workflow
+from components.editorial_readability import analyze_draft, ReadabilityReviewRequired
 from database import Database
 
 _COOKIE = "__Secure-logos-editor"
@@ -192,7 +193,11 @@ def _draft(token, publication_id, payload=None, *, preview=False):
         editor_uid = context.uid
         if payload is None:
             current = read_draft(db, uid)
-            return (current, render_draft_html(db, current.content)) if preview else current
+            if preview:
+                report,html=analyze_draft(db,current)
+                require_editor_permission(db,token,"read",uid)
+                return current,html,report
+            return current
         if context.own_only and not _draft_image_ids(payload["content"]) <= _draft_image_ids(read_draft(db, uid).content):
             raise EditorPermissionDenied("Добавление закрытых изображений недоступно автору")
         if "cover_asset_id" in payload:
@@ -216,7 +221,18 @@ def _publish(token, publication_id, payload):
         require_editor_permission(db, token, "publish", _publication_id(publication_id))
         return publish_draft(db, _publication_id(publication_id),
                              expected_version=payload["expected_version"], editor_token=token,
-                             include_images=payload.get("include_images", False), expected_state_version=payload.get("expected_state_version"))
+                             include_images=payload.get("include_images", False), expected_state_version=payload.get("expected_state_version"),
+                             readability_reason=payload.get("readability_reason"))
+
+
+def _readability(token, publication_id):
+    with Database.connect_database(editor=True) as db, db.begin():
+        uid=_publication_id(publication_id)
+        require_editor_permission(db,token,"read",uid)
+        current=read_draft(db,uid)
+        report,_=analyze_draft(db,current)
+        require_editor_permission(db,token,"read",uid)
+        return report
 
 
 def _lifecycle(token, publication_id, payload):
@@ -534,7 +550,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             if publish:
                 result = await run_in_threadpool(_publish, token, publication_id, payload)
             elif preview:
-                result, html = await run_in_threadpool(_draft, token, publication_id, preview=True)
+                result, html, report = await run_in_threadpool(_draft, token, publication_id, preview=True)
             else:
                 result = await run_in_threadpool(_draft, token, publication_id, payload)
         except EditorPermissionDenied:
@@ -548,6 +564,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                                 status_code=409, headers=_PRIVATE_HEADERS)
         except WorkflowConflict as exc:
             return _error(409, str(exc))
+        except ReadabilityReviewRequired as exc:
+            return JSONResponse({"detail":str(exc),"code":"readability_review_required","readability":exc.report},status_code=422,headers=_PRIVATE_HEADERS)
         except (DraftImageInvalid, PrivateDraftImages) as error:
             return _error(422, str(error))
         except ValueError:
@@ -560,7 +578,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if result.cover_asset_id is not None:
             value["cover_asset_id"] = str(result.cover_asset_id)
         if preview:
-            value.update(title=result.title, html=html)
+            value.update(title=result.title, html=html, readability=report)
             return JSONResponse(value, headers={**_PRIVATE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
         if not publish:
             value.update(title=result.title, content=result.content)
@@ -1471,6 +1489,19 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.post("/drafts/{publication_id}/note-transfer")
     async def transfer_note(request: Request, publication_id: str):
         return await _note_transfer_response(request,publication_id,"transfer")
+    @router.get("/drafts/{publication_id}/readability")
+    async def readability(request: Request, publication_id: str):
+        if not allowed(request,same_origin_read=True):return _error(403,"Проверка доступна только на сайте Логоса")
+        token=request.cookies.get(_COOKIE)
+        if not token:return _error(401,"Сессия редактора недействительна")
+        if request.query_params:return _error(422,"Некорректные параметры")
+        try:report=await run_in_threadpool(_readability,token,publication_id)
+        except EditorPermissionDenied:return _error(403,"Недостаточно редакционных полномочий")
+        except EditorAccessDenied:return _error(401,"Сессия редактора недействительна")
+        except DraftNotFound:return _error(404,"Черновик не найден")
+        except (DraftImageInvalid,ValueError):return _error(422,"Не удалось проверить сохранённую редакцию")
+        except SQLAlchemyError:return _error(503,"Проверка временно недоступна")
+        return JSONResponse(report,headers={**_PRIVATE_HEADERS,"X-Robots-Tag":"noindex, nofollow"})
 
     async def history_response(request, publication_id, version=None):
         if not allowed(request, same_origin_read=True):
@@ -1523,11 +1554,11 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(403, "Публикация доступна только на сайте Логоса")
         if not request.cookies.get(_COOKIE):
             return _error(401, "Сессия редактора недействительна")
-        payload, error = await _read_json(request, _MAX_BODY)
+        payload, error = await _read_json(request, 16384)
         if error is not None:
             return error
         if (not isinstance(payload, dict) or "expected_version" not in payload
-                or set(payload) - {"expected_version", "include_images", "expected_state_version"}
+                or set(payload) - {"expected_version", "include_images", "expected_state_version", "readability_reason"}
                 or type(payload.get("include_images", False)) is not bool):
             return _error(422, "Укажите проверенную версию и подтвердите иллюстрации отдельно")
         return await draft_response(request, publication_id, payload, publish=True)
@@ -1574,13 +1605,13 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if not token:return _error(401, "Сессия редактора недействительна")
         payload=None
         if request.method=="POST":
-            payload,error=await _read_json(request,4096)
+            payload,error=await _read_json(request,32768)
             if error is not None:return error
             required={"operation","expected_version","expected_state_version","expected_workflow_version"}
-            if not isinstance(payload,dict) or not required<=payload.keys()<=required|{"note","scheduled_at","include_images"}:
+            if not isinstance(payload,dict) or not required<=payload.keys()<=required|{"note","scheduled_at","include_images","readability_reason"}:
                 return _error(422, "Укажите проверенные версии и редакционное решение")
             operation=payload["operation"]
-            if not isinstance(operation,str) or operation not in {"submit","approve","reject","withdraw","schedule"} or ("scheduled_at" in payload)!=(operation=="schedule") or ("include_images" in payload and operation not in {"approve","schedule"}):
+            if not isinstance(operation,str) or operation not in {"submit","approve","reject","withdraw","schedule"} or ("scheduled_at" in payload)!=(operation=="schedule") or ("include_images" in payload and operation not in {"approve","schedule"}) or ("readability_reason" in payload and operation != "approve"):
                 return _error(422, "Некорректная операция")
         elif request.query_params:
             return _error(422, "Некорректные параметры")
@@ -1594,6 +1625,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(404, "Материал не найден")
         except WorkflowConflict as exc:
             return _error(409,str(exc))
+        except ReadabilityReviewRequired as exc:
+            return JSONResponse({"detail":str(exc),"code":"readability_review_required","readability":exc.report},status_code=422,headers=_PRIVATE_HEADERS)
         except (PrivateDraftImages,DraftImageInvalid,ValueError) as exc:
             return _error(422,str(exc))
         except SQLAlchemyError:

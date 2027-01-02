@@ -14,12 +14,20 @@ from components.editorial_notes import _get, revision
 from components.editorial_research import _uid, ResearchConflict, ResearchNotFound
 
 EVENTS=table('note_transfer_events',column('id',Uuid),column('publication_id',Uuid),
-    column('base_version',Integer),column('new_version',Integer),column('actor_uid',Uuid),
+    column('base_version',Integer),column('base_state_version',Integer),column('new_version',Integer),column('actor_uid',Uuid),
     column('note_id',Uuid),column('note_version',Integer),column('start_offset',Integer),
     column('end_offset',Integer),column('insert_offset',Integer),column('fragment_sha256',String),
     column('request_hash',String))
 _BLOCK={'p','h2','h3','h4','h5','h6','li','blockquote','td','th','figcaption','pre'}
 _MAX_FRAGMENT=16384
+
+
+class NoteTransferStateConflict(Exception):
+    def __init__(self,current):
+        self.current_version=current.version
+        self.current_state_version=current.state_version
+        self.status=current.status
+
 
 
 class NoteText(HTMLParser):
@@ -90,22 +98,22 @@ def _receipt(row):
 
 
 def _response(row,current):
-    return {'receipt':_receipt(row),'current_version':current.version,
+    return {'receipt':_receipt(row),'current_version':current.version,'current_state_version':current.state_version,'current_status':current.status,
             'draft': {'publication_id':str(current.publication_id),'version':current.version,
                       'title':current.title,'content':current.content,
                       'published_version':current.published_version,'state_version':current.state_version,
                       'status':current.status,'category_id':str(current.category_id) if current.category_id else None,
                       'metadata':current.metadata,
                       **({'cover_asset_id':str(current.cover_asset_id)} if current.cover_asset_id else {})}
-            if current.version==row['new_version'] else None}
+            if current.version==row['new_version'] and current.state_version==row['base_state_version'] else None}
 
 
 def transfer(db,owner,publication_id,payload):
-    names={'uid','expected_version','note_id','note_version','start_offset','end_offset','insert_offset','fragment_sha256'}
+    names={'uid','expected_version','expected_state_version','note_id','note_version','start_offset','end_offset','insert_offset','fragment_sha256'}
     if not isinstance(payload,dict) or set(payload)!=names:raise ValueError()
     uid=_creation_uid(payload['uid']);note_id=_uid(payload['note_id'])
-    version,start,end,offset=(payload[k] for k in ('expected_version','start_offset','end_offset','insert_offset'))
-    if any(type(n) is not int for n in (version,start,end,offset,payload['note_version'])) or not (version>0 and 0<=start<end and offset>=0):
+    version,state,start,end,offset=(payload[k] for k in ('expected_version','expected_state_version','start_offset','end_offset','insert_offset'))
+    if any(type(n) is not int for n in (version,state,start,end,offset,payload['note_version'])) or not (version>0 and state>=0 and 0<=start<end and offset>=0):
         raise ValueError()
     if not isinstance(payload['fragment_sha256'],str) or len(payload['fragment_sha256'])!=64:raise ValueError()
     digest=sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
@@ -115,7 +123,7 @@ def transfer(db,owner,publication_id,payload):
         if old['actor_uid']!=owner or old['publication_id']!=publication_id or old['request_hash']!=digest:raise ResearchConflict()
         return _response(old,current)
     if current.version!=version:raise DraftConflict(current.version)
-    if current.status=='archived':raise ResearchConflict()
+    if current.state_version!=state or current.status=='archived':raise NoteTransferStateConflict(current)
     src=preview(db,owner,str(note_id),payload['note_version'],lock=True)
     if end>len(src['text']):raise ValueError()
     selected=src['text'][start:end]
@@ -128,7 +136,7 @@ def transfer(db,owner,publication_id,payload):
     saved=save_draft(db,publication_id,expected_version=version,editor_uid=owner,
                      title=current.title,content=content)
     if saved.version!=version+1:raise ResearchConflict()
-    row=db.execute(insert(EVENTS).values(id=uid,publication_id=publication_id,base_version=version,
+    row=db.execute(insert(EVENTS).values(id=uid,publication_id=publication_id,base_version=version,base_state_version=state,
         new_version=saved.version,actor_uid=owner,note_id=note_id,note_version=payload['note_version'],
         start_offset=start,end_offset=end,insert_offset=offset,fragment_sha256=payload['fragment_sha256'],
         request_hash=digest).returning(*EVENTS.c)).mappings().one()

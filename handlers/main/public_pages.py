@@ -4,6 +4,7 @@ The JSON API remains authoritative for visibility and the reading HTML sanitizer
 This module never reads editor sessions, drafts, or private source files.
 """
 from html import escape
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -119,6 +120,54 @@ def _cover(article, origin):
     return origin+url
 
 
+_UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+_PUBLIC_READING_IMAGE = re.compile(
+    r'/api/public/v1/sites/logos/(?:publications/' + _UUID +
+    r'/images|categories/' + _UUID + r'/cover)/' + _UUID
+)
+
+
+class _ReadingImageLinks(HTMLParser):
+    """Add native links to the already-sanitized public HTML, without reserializing it."""
+
+    def __init__(self, content):
+        super().__init__(convert_charrefs=False)
+        self.offsets = [0]
+        self.offsets.extend(match.end() for match in re.finditer(r'\n', content))
+        self.links = 0
+        self.edits = []
+        self.feed(content)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a':
+            self.links += 1
+        if tag != 'img' or self.links:
+            return
+        src = [value for name, value in attrs if name == 'src']
+        if len(src) != 1 or not src[0] or not _PUBLIC_READING_IMAGE.fullmatch(src[0]):
+            return
+        alt = next((value for name, value in attrs if name == 'alt'), None)
+        label = 'Открыть изображение' + (': ' + alt if alt else '')
+        line, column = self.getpos()
+        start = self.offsets[line - 1] + column
+        end = start + len(self.get_starttag_text())
+        self.edits.append((start, end,
+            '<a class="article-image-zoom" href="' + escape(src[0], quote=True) +
+            '" aria-label="' + escape(label, quote=True) + '">'))
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.links:
+            self.links -= 1
+
+
+def _reading_image_links(content):
+    # SSR only: no changes to the authoritative API, saved HTML or existing links.
+    for start, end, opening in reversed(_ReadingImageLinks(content).edits):
+        content = content[:start] + opening + content[start:end] + '</a>' + content[end:]
+    return content
+
+
 def _article(article, origin):
     profile = _profile(article)
     authors = profile.get('authors') or []
@@ -173,7 +222,7 @@ def _article(article, origin):
         body+='<p role="note"><strong>Внимание: материал содержит спойлеры.</strong></p>'
     if reading.get('works'):
         body+='<p>Произведения: '+', '.join(_link('/works/'+segment(row['id']),row['title']) for row in reading['works'])+'</p>'
-    body += '<div class="article-sheet__reading"><div class="article-sheet__content">'+article['content']+'</div></div>'
+    body += '<div class="article-sheet__reading"><div class="article-sheet__content">'+_reading_image_links(article['content'])+'</div></div>'
     if reading.get('scripture'):
         body+='<section><h2>Библейские ссылки</h2>'
         for row in reading['scripture']:

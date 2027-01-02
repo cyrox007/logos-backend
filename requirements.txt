@@ -29,3 +29,4 @@ charset-normalizer==3.5.3
 markdown-it-py==4.4.0
 mdit-py-plugins==0.8.0
 mdurl==0.1.2
+defusedxml==0.7.1

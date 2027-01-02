@@ -27,8 +27,9 @@ _MAX_OWNER_CANCELLATIONS = 128
 
 
 class ImportError(ValueError):
-    def __init__(self, code='import_invalid'):
+    def __init__(self, code='import_invalid', reason=None):
         self.code = code
+        self.reason = reason
         super().__init__(code)
 
 
@@ -186,6 +187,15 @@ def _state(db, row):
               'images':[dict(found[key], status='uploaded') if key in found else {'key':key,'status':'pending'} for key in keys]}
     if row['completed']:
         result.update(publication_id=str(row['id']), version=1)
+        source=db.execute(text("SELECT source_sha256 FROM research_article_import_origins WHERE publication_id=:id AND owner_uid=:owner AND source_format='docx'"),
+            {'id':row['id'],'owner':row['owner_uid']}).scalar_one_or_none()
+        if source is not None:result.update(docx_ready=True,docx_sha256=source)
+    else:
+        origin=(row['payload'] or {}).get('origin') or {}
+        if origin.get('format')=='docx':
+            from components import editorial_article_docx as docx
+            ready=docx.ready(db,row['id'],origin)
+            result.update(docx_ready=ready,docx_sha256=origin['source_sha256'] if ready else None)
     return result
 
 
@@ -199,6 +209,21 @@ def origin_preview(db,owner,payload):
     if value['state']=='new':
         _required_category(db,payload['category_id'])
     return value
+
+
+def docx_preview(db,owner,raw):
+    from components import editorial_article_docx as docx
+    return docx.preview(db,owner,raw)
+
+
+def docx_upload(db,owner,uid,raw):
+    from components import editorial_article_docx as docx
+    return docx.raw_stage(db,owner,uid,raw)
+
+
+def docx_original(db,owner,uid):
+    from components import editorial_article_docx as docx
+    return docx.download(db,owner,uid)
 
 
 def origin_original(db,owner,uid):
@@ -281,6 +306,10 @@ def complete(db, owner, uid):
         origins.require_new(db,owner,payload,prepared)
     stored = db.execute(text('SELECT key, normalized_sha256, normalized_bytes FROM editor_article_import_images WHERE import_id=:id'), {'id':row['id']}).mappings().all()
     _require({r['key'] for r in stored} == set(manifest), 'import_incomplete')
+    is_docx=prepared is not None and prepared['source_format']=='docx'
+    if is_docx:
+        from components import editorial_article_docx as docx
+        docx.consume(db,row['id'],prepared,payload)
     # Move one bounded image at a time; rollback restores all staged bytes and
     # removes every newly created media asset if any validation/first save fails.
     ids = {}
@@ -301,6 +330,7 @@ def complete(db, owner, uid):
         bound=[dict(manifest[item['key']],normalized_sha256=item['normalized_sha256'],
                     normalized_bytes=item['normalized_bytes'],asset_id=str(ids[item['key']])) for item in sorted(stored,key=lambda i:i['key'])]
         origins.finish(db,owner,row['id'],prepared,bound)
+        if is_docx:docx.remove_stage(db,row['id'])
     db.execute(text('UPDATE editor_article_imports SET completed=true,payload=NULL WHERE id=:id'), {'id':row['id']})
     return _state(db,_row(db,row['id'],owner))
 

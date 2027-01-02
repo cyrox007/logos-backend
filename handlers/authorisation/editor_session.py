@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 import json
+import re
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
@@ -76,8 +77,10 @@ _PRIVATE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosn
 class _LoginBudget:
     """Ограниченный бюджет процесса. На входном прокси нужна общая квота."""
 
-    def __init__(self):
+    def __init__(self, peer_limit=8, total_limit=60):
         self._lock = Lock()
+        self._peer_limit=peer_limit
+        self._total_limit=total_limit
         self._until = 0.0
         self._total = 0
         self._peers = {}
@@ -90,7 +93,7 @@ class _LoginBudget:
                 self._total = 0
                 self._peers.clear()
             used = self._peers.get(peer, 0)
-            if used >= 8 or self._total >= 60:
+            if used >= self._peer_limit or self._total >= self._total_limit:
                 return max(1, int(self._until - now + 1))
             self._peers[peer] = used + 1
             self._total += 1
@@ -404,6 +407,9 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     qr_budget = _LoginBudget()
     login_slots = CapacityLimiter(2)
     upload_slots = CapacityLimiter(2)
+    docx_slots = CapacityLimiter(1)
+    docx_budget = _LoginBudget(peer_limit=6,total_limit=12)
+    docx_download_budget = _LoginBudget(peer_limit=6,total_limit=12)
     private_search_slots = CapacityLimiter(2)
 
     def allowed(request, *, same_origin_read=False):
@@ -964,7 +970,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 raise EditorAccessDenied("Нет действующей редакционной сессии")
             return result
 
-    def _import_error(code, status=422):
+    def _import_error(code, status=422, reason=None):
         messages = {"import_invalid": "Проверьте HTML, изображения и контрольные суммы",
                     "import_conflict": "Импорт уже завершён, занят или параметры изменились",
                     "import_cancelled": "Этот импорт явно отменён; повторное создание запрещено",
@@ -973,8 +979,15 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                     "import_incomplete": "Загрузите все изображения перед сохранением черновика",
                     "import_quota": "Закрытая медиатека заполнена",
                     "import_origin_quota": "Лимит хранения исходников исследовательских статей достигнут",
+                    "import_docx_unsupported": "Структура DOCX не соответствует поддерживаемой политике. Файл не сохранён",
+                    "import_docx_incomplete": "Не загружен проверенный исходный DOCX",
+                    "import_docx_busy": "Подготовка DOCX занята. Повторите проверку позже",
                     "import_not_found": "Импорт не найден или срок хранения истёк"}
-        return JSONResponse({"detail": messages[code], "code": code}, status_code=status, headers=_PRIVATE_HEADERS)
+        headers={**_PRIVATE_HEADERS,**({"Retry-After":"2"} if code=="import_docx_busy" else {})}
+        result={"detail":messages[code],"code":code}
+        if code=="import_docx_unsupported" and isinstance(reason,str) and re.fullmatch(r"[a-z0-9_]{1,80}",reason):
+            result["reason"]=reason
+        return JSONResponse(result,status_code=status,headers=headers)
 
     async def import_response(request, operation, *args, body=None):
         if not allowed(request, same_origin_read=request.method == "GET"):
@@ -1001,6 +1014,39 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 if error is not None:
                     return error
                 args = (payload,)
+            elif body == "docx" or operation is article_import.docx_original:
+                from components.editorial_article_docx import DOCX_MIME,DOCX_MAX_BYTES
+                # Exact MIME, actor & ACL and bounded budget before reading or
+                # parsing bytes. No broad archive endpoint or larger legacy body.
+                if body=="docx" and request.headers.get("content-type","").strip().lower()!=DOCX_MIME:
+                    return _error(415,"Ожидается исходный DOCX")
+                await run_in_threadpool(_import_operation, token, expected_actor, lambda db, owner: None)
+                try:
+                    docx_slots.acquire_nowait()
+                except WouldBlock:
+                    return _import_error("import_docx_busy",429)
+                try:
+                    budget_for_request=docx_budget if body=="docx" else docx_download_budget
+                    delay=budget_for_request.retry_after(str(expected_actor))
+                    if delay is not None:
+                        return _error(429,"Слишком много запросов DOCX. Повторите позже",**{"Retry-After":str(delay)})
+                    if body=="docx":
+                        length=request.headers.get("content-length")
+                        if length is not None:
+                            try:size=int(length)
+                            except ValueError:return _import_error("import_invalid")
+                            if size<1:return _import_error("import_invalid")
+                            if size>DOCX_MAX_BYTES:return _error(413,"Исходный DOCX больше 8 МиБ")
+                        raw,error=await _read_body(request,DOCX_MAX_BYTES,timeout=30)
+                        if error is not None:return error
+                        result=await run_in_threadpool(_import_operation,token,expected_actor,operation,*args,raw)
+                        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+                    raw,sha,uid=await run_in_threadpool(_import_operation,token,expected_actor,operation,*args)
+                    return Response(raw,media_type=DOCX_MIME,headers={**_PRIVATE_HEADERS,
+                        "Content-Disposition":f'attachment; filename="original-{uid}.docx"',
+                        "X-Logos-Source-Sha256":sha})
+                finally:
+                    docx_slots.release()
             elif body == "image":
                 mime = request.headers.get("content-type", "").strip().lower()
                 if mime not in {"image/png", "image/jpeg", "image/webp"}:
@@ -1025,7 +1071,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(401, "Сессия редактора недействительна")
         except article_import.ImportError as exc:
             code = exc.code
-            return _import_error(code, 404 if code == "import_not_found" else 422 if code == "import_invalid" else 409)
+            return _import_error(code, 404 if code == "import_not_found" else 429 if code=="import_docx_busy" else 422 if code in ("import_invalid","import_docx_unsupported") else 409,reason=exc.reason)
         except (DraftCreationConflict, PublicationSlugTaken):
             return _import_error("import_conflict", 409)
         except MediaLibraryFull:
@@ -1046,6 +1092,18 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.post("/article-imports")
     async def begin_article_import(request: Request):
         return await import_response(request, article_import.begin, body="json")
+
+    @router.post("/article-imports/docx-preview")
+    async def preview_article_import_docx(request: Request):
+        return await import_response(request, article_import.docx_preview, body="docx")
+
+    @router.put("/article-imports/{uid}/docx-original")
+    async def upload_article_import_docx(request: Request, uid: str):
+        return await import_response(request, article_import.docx_upload, uid, body="docx")
+
+    @router.get("/article-imports/origins/{uid}/docx-original")
+    async def download_article_import_docx(request: Request, uid: str):
+        return await import_response(request, article_import.docx_original, uid)
 
     @router.post("/article-imports/origin-preview")
     async def preview_article_import_origin(request: Request):

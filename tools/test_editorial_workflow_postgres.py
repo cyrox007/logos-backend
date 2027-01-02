@@ -228,8 +228,10 @@ class WorkflowContract(TestCase):
         history=self.call('GET',p+'/workflow',200,'chief')['history']
         self.assertEqual([x['action'] for x in history],['publish','readability_ack_v1'])
         self.assertEqual((history[1]['actor_uid'],history[1]['draft_version'],history[1]['state_version'],history[1]['note']),(str(self.users['editor']),d.version,d.state_version,'Сохраняем неизменный первоисточник'))
-        with Session(self.engine) as db:self.assertEqual(read_draft(db,pid).content,d.content)
-        with self.opener.open(self.origin+'/api/public/v1/sites/logos/publications/'+str(pid),timeout=10) as public:
+        with Session(self.engine) as db:
+            self.assertEqual(read_draft(db,pid).content,d.content)
+            slug=db.scalar(text('SELECT slug FROM publications WHERE id=:pid'),{'pid':pid})
+        with self.opener.open(self.origin+'/api/public/v1/sites/logos/publications/'+slug,timeout=10) as public:
             raw=public.read();self.assertEqual(public.status,200);self.assertNotIn(b'data-logos-readability',raw);self.assertNotIn(b'readability_reason',raw);self.assertNotIn('Сохраняем неизменный первоисточник'.encode(),raw)
         # Already-published version is idempotent. Withdraw changes state and
         # does not carry the old exception to a new publication action.

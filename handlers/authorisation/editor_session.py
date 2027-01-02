@@ -972,6 +972,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                     "import_actor_mismatch": "Редакторская сессия изменилась; импорт не выполнен",
                     "import_incomplete": "Загрузите все изображения перед сохранением черновика",
                     "import_quota": "Закрытая медиатека заполнена",
+                    "import_origin_quota": "Лимит хранения исходников исследовательских статей достигнут",
                     "import_not_found": "Импорт не найден или срок хранения истёк"}
         return JSONResponse({"detail": messages[code], "code": code}, status_code=status, headers=_PRIVATE_HEADERS)
 
@@ -1045,6 +1046,14 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.post("/article-imports")
     async def begin_article_import(request: Request):
         return await import_response(request, article_import.begin, body="json")
+
+    @router.post("/article-imports/origin-preview")
+    async def preview_article_import_origin(request: Request):
+        return await import_response(request, article_import.origin_preview, body="json")
+
+    @router.get("/article-imports/origins/{uid}/original")
+    async def get_article_import_origin_original(request: Request, uid: str):
+        return await import_response(request, article_import.origin_original, uid)
 
     @router.get("/article-imports/current")
     async def current_article_import(request: Request):

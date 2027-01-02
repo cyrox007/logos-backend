@@ -143,6 +143,7 @@ jobs:
             --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
           python -m unittest discover -s tools -p 'test_editorial_media_extended_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_article_import_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          LOGOS_TEST_BACKUP_RESTORE=1 python -m unittest discover -s tools -p 'test_editorial_article_origins_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_research_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_notes_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_research_links_postgres.py' -v 2>&1 | tee -a "$work/results.txt"

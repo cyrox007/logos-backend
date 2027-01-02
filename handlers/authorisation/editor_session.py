@@ -1402,14 +1402,13 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     # M09: existing draft permission, exact expected actor and private note ownership.
     from components import editorial_note_transfer as note_transfer
 
-    def _note_transfer_operation(token, expected_actor, publication_id, operation, *args):
+    def _private_article_operation(token, expected_actor, publication_id, operation, *args):
         with Database.connect_database(editor=True) as db, db.begin():
             uid = _publication_id(publication_id)
             context = require_editor_permission(db, token, "write", uid)
             if context.uid != expected_actor:
                 raise research.ResearchActorMismatch()
-            result = (note_transfer.transfer(db, context.uid, uid, *args)
-                      if operation == "transfer" else note_transfer.preview(db, context.uid, *args))
+            result = operation(db, context.uid, uid, *args)
             after = require_editor_permission(db, token, "write", uid)
             if after.uid != expected_actor or resolve_editor(db, token) != expected_actor:
                 raise EditorAccessDenied()
@@ -1442,7 +1441,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 if not v.isascii() or not v.isdecimal() or len(v)>9 or int(v)<1:
                     raise ValueError()
                 args = (params["note_id"], int(v))
-            result = await run_in_threadpool(_note_transfer_operation, token, actor, publication_id, operation, *args)
+            service = note_transfer.transfer if operation == "transfer" else (lambda db, owner, uid, *values: note_transfer.preview(db, owner, *values))
+            result = await run_in_threadpool(_private_article_operation, token, actor, publication_id, service, *args)
         except EditorPermissionDenied:
             return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:
@@ -1468,6 +1468,65 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.post("/drafts/{publication_id}/note-transfer")
     async def transfer_note(request: Request, publication_id: str):
         return await _note_transfer_response(request,publication_id,"transfer")
+
+    # M10 uses the same article-scoped frozen-actor transaction as M09.
+    from components import editorial_change_proposals as proposals
+
+    async def _proposal_response(request, publication_id, operation, *args):
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Предложения доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        actors = request.headers.getlist("x-logos-research-actor")
+        try:
+            if len(actors) != 1 or request.headers.get("content-encoding"):
+                raise ValueError()
+            actor = research._uid(actors[0])
+            params = dict(request.query_params)
+            if len(params) != len(request.query_params.multi_items()) or (params and operation is not proposals.listing):
+                raise ValueError()
+            if operation is proposals.listing:
+                args = (*args, params)
+            elif request.method == "POST":
+                payload, error = await _read_json(request, _MAX_DRAFT_BODY if operation is proposals.create else 16384)
+                if error is not None:
+                    return error
+                args = (*args, payload)
+            result = await run_in_threadpool(_private_article_operation, token, actor, publication_id, operation, *args)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except (DraftNotFound, research.ResearchNotFound):
+            return _error(404, "Черновик или предложение недоступны")
+        except research.ResearchActorMismatch:
+            return JSONResponse({"code":"research_actor_mismatch"},status_code=409,headers=_PRIVATE_HEADERS)
+        except DraftConflict as exc:
+            return JSONResponse({"code":"draft_version_conflict","current_version":exc.current_version},status_code=409,headers=_PRIVATE_HEADERS)
+        except research.ResearchConflict:
+            return _error(409, "Не подтверждена редакция или идентификатор предложения")
+        except (ValueError,TypeError,RecursionError):
+            return _error(422, "Проверьте редакцию и HTML предложения")
+        except SQLAlchemyError:
+            return _error(503, "Предложения временно недоступны")
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/proposals")
+    async def list_proposals(request: Request, publication_id: str):
+        return await _proposal_response(request,publication_id,proposals.listing)
+
+    @router.get("/drafts/{publication_id}/proposals/{proposal_id}")
+    async def read_proposal(request: Request, publication_id: str, proposal_id: str):
+        return await _proposal_response(request,publication_id,proposals.detail,proposal_id)
+
+    @router.post("/drafts/{publication_id}/proposals")
+    async def create_proposal(request: Request, publication_id: str):
+        return await _proposal_response(request,publication_id,proposals.create)
+
+    @router.post("/drafts/{publication_id}/proposals/{proposal_id}/decision")
+    async def decide_proposal(request: Request, publication_id: str, proposal_id: str):
+        return await _proposal_response(request,publication_id,proposals.decision,proposal_id)
 
     async def history_response(request, publication_id, version=None):
         if not allowed(request, same_origin_read=True):

@@ -25,6 +25,7 @@ from components import editorial_notes as notes
 from components import editorial_research_links as research_links
 from components import editorial_methodology as methodology
 from components import editorial_sources_private as evidence
+from components import editorial_research_claims as claims
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1120,7 +1121,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             from urllib.parse import quote
             name,data=result
             return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
-        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use):
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
@@ -1211,6 +1212,31 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.put("/researches/{uid}/methodology")
     async def change_research_methodology(request: Request, uid: str):
         return await research_response(request, "write", methodology.change_pins, uid, body=True)
+
+    @router.get("/researches/{uid}/claims")
+    async def research_claims(request: Request,uid:str):
+        return await research_response(request,"read",claims.list_claims,uid,query=True)
+
+    @router.post("/researches/{uid}/claims")
+    async def create_research_claim(request: Request,uid:str):
+        return await research_response(request,"write",claims.create,uid,body=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}")
+    async def read_research_claim(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"read",claims.read,uid,claim_id)
+
+    @router.put("/researches/{uid}/claims/{claim_id}")
+    async def change_research_claim(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"write",claims.change,uid,claim_id,body=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}/history")
+    async def research_claim_history(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"read",claims.history,uid,claim_id,query=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}/history/{version}")
+    async def research_claim_revision(request: Request,uid:str,claim_id:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",claims.revision,uid,claim_id,int(version))
 
     @router.get("/research-sources")
     async def research_sources(request: Request):

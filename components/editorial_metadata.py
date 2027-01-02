@@ -7,7 +7,15 @@ from uuid import UUID, uuid4
 from sqlalchemy import Boolean, Integer, Uuid, column, insert, select, table, update
 
 AUTHORS = table('editorial_authors', column('id', Uuid), column('name'), column('biography'), column('version', Integer))
-SOURCES = table('editorial_sources', column('id', Uuid), column('description'), column('url'), column('archive_reference'), column('version', Integer),column('author_id',Uuid),column('work_title'),column('edition'))
+SOURCES = table('editorial_sources', column('id', Uuid), column('description'), column('url'), column('archive_reference'), column('version', Integer),column('author_id',Uuid),column('work_title'),column('edition'),column('scope'),column('owner_uid',Uuid))
+SOURCE_FIELDS=('id','description','url','archive_reference','version','author_id','work_title','edition')
+PUBLIC_SNAPSHOT_FIELDS={'editorial_authors':('id','name','biography'),'editorial_sources':tuple(k for k in SOURCE_FIELDS if k!='version'),'editorial_works':('id','title','kind','year','genre','creators','characters','questions')}
+def _registry_columns(registry):
+    return [registry.c[k] for k in SOURCE_FIELDS] if registry is SOURCES else list(registry.c)
+
+def _shared(registry):
+    return (registry.c.scope=='shared',) if registry is SOURCES else ()
+
 PUBLICATION_TYPES = table('editorial_publication_types', column('id', Uuid), column('name'), column('review_date_applicable', Boolean), column('version', Integer))
 REGISTRIES = {'authors': AUTHORS, 'sources': SOURCES, 'publication-types': PUBLICATION_TYPES, 'collections': None, 'works':None}
 PAGE_SIZE = 50
@@ -61,7 +69,7 @@ def list_registry(session, kind, before=None):
         registry=WORKS
     else:
         registry = REGISTRIES[kind]
-    q = select(registry).order_by(registry.c.id).limit(PAGE_SIZE + 1)
+    q = select(*_registry_columns(registry)).where(*_shared(registry)).order_by(registry.c.id).limit(PAGE_SIZE + 1)
     if before is not None:
         q = q.where(registry.c.id > parse_id(before))
     rows = session.execute(q).mappings().all()
@@ -103,14 +111,14 @@ def write_registry(session, kind, payload, identifier=None):
             if session.scalar(select(AUTHORS.c.id).where(AUTHORS.c.id==author)) is None:raise ValueError('Автор не найден')
         values.update(author_id=author,work_title=plain(payload['work_title'],500),edition=plain(payload['edition'],1000))
     if identifier is None:
-        row = session.execute(insert(registry).values(id=uuid4(), version=1, **values).returning(*registry.c)).mappings().one()
+        row = session.execute(insert(registry).values(id=uuid4(), version=1, **values).returning(*_registry_columns(registry))).mappings().one()
     else:
         uid = parse_id(identifier)
         version = payload['expected_version']
         if type(version) is not int or not 1 <= version < 2147483647:
             raise ValueError('Некорректная версия')
-        row = session.execute(update(registry).where(registry.c.id == uid, registry.c.version == version)
-            .values(version=version+1, **values).returning(*registry.c)).mappings().one_or_none()
+        row = session.execute(update(registry).where(registry.c.id == uid, registry.c.version == version, *_shared(registry))
+            .values(version=version+1, **values).returning(*_registry_columns(registry))).mappings().one_or_none()
         if row is None:
             raise RegistryConflict('Запись уже изменена или отсутствует')
     return _payload(dict(row))
@@ -127,12 +135,12 @@ def _ordered_snapshots(session, registry, values, limit, current=(), refresh=Non
         raise ValueError('Некорректное обновление снимка')
     previous = {parse_id(row['id']):row for row in current}
     requested = [uid for uid in ids if uid not in previous or str(uid) in refresh]
-    rows = session.execute(select(registry).where(registry.c.id.in_(requested))).mappings().all() if requested else []
+    rows = session.execute(select(*_registry_columns(registry)).where(registry.c.id.in_(requested),*_shared(registry))).mappings().all() if requested else []
     result = {uid:previous[uid] for uid in ids if uid in previous and uid not in requested}
     for row in rows:
         if str(row['id']) in refresh and row['version'] != refresh[str(row['id'])]:
             raise RegistryConflict('Запись справочника уже изменена')
-        result[row['id']] = {k:v for k,v in _payload(dict(row)).items() if k != 'version'}
+        result[row['id']] = {k:v for k,v in _payload(dict(row)).items() if k in PUBLIC_SNAPSHOT_FIELDS[registry.name]}
         if registry is SOURCES:
             snapshot=result[row['id']]
             if row.get('author_id'):

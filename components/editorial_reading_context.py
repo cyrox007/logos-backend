@@ -65,7 +65,7 @@ def snapshot_context(db,payload,current,bibliography):
         media_reference_guard(db);m=_MEDIA.c
         # Bytes never copied; admitted source assets are immutable. The exact
         # metadata and SHA are saved in the article's version.
-        rows={row['id']:dict(row) for row in db.execute(select(m.id,m.original_name,m.mime_type,m.size_bytes,m.sha256).where(m.id.in_(ids),m.is_public.is_(False),m.private_image.is_not(None),m.mime_type.in_(tuple(_ALLOWED)),m.size_bytes.between(1,MAX_IMAGE_BYTES))).mappings().all()}
+        rows={row['id']:dict(row) for row in db.execute(select(m.id,m.original_name,m.mime_type,m.size_bytes,m.sha256).where(m.id.in_(ids),m.scope=="article_editor",m.is_public.is_(False),m.private_image.is_not(None),m.mime_type.in_(tuple(_ALLOWED)),m.size_bytes.between(1,MAX_IMAGE_BYTES))).mappings().all()}
         if set(rows)!=ids:raise ValueError('Приложение отсутствует в проверенной медиатеке')
         previous={r['asset_id']:r for r in (current or {}).get('attachments',[])}
         for attachment in attachments:

@@ -20,6 +20,7 @@ from components.editor_entry import DEFAULT_EDITOR_ENTRY, validate_editor_entry
 from components.editor_entry_settings import current_entry, read_entry, write_entry, EntryUnavailable, EntryConflict
 from components.auth import editor_admin
 from components import editorial_article_import as article_import
+from components import editorial_research as research
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1042,6 +1043,98 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.delete("/article-imports/{uid}")
     async def discard_article_import(request: Request, uid: str):
         return await import_response(request, article_import.discard, uid)
+
+    def _research_operation(token, expected_actor, permission, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            context = require_editor_permission(db, token, permission)
+            if context.uid != expected_actor:
+                raise research.ResearchActorMismatch()
+            result = operation(db, context.uid, *args)
+            if resolve_editor(db, token) != context.uid:
+                raise EditorAccessDenied()
+            return result
+
+    async def research_response(request, permission, operation, *args, body=False, query=False):
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Исследования доступны только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        actors = request.headers.getlist("x-logos-research-actor")
+        if len(actors) != 1:
+            return _error(422, "Укажите исходного редактора")
+        try:
+            actor = research._uid(actors[0])
+            if request.headers.get("content-encoding"):
+                raise ValueError()
+            params = dict(request.query_params)
+            if len(params) != len(request.query_params.multi_items()) or (params and not query):
+                raise ValueError()
+            if body:
+                await run_in_threadpool(_research_operation, token, actor, permission, lambda db, owner: None)
+                payload, error = await _read_json(request, 300 * 1024)
+                if error is not None:
+                    return error
+                args = (*args, payload)
+            if query:
+                args = (*args, params)
+            result = await run_in_threadpool(_research_operation, token, actor, permission, operation, *args)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except research.ResearchNotFound:
+            return _error(404, "Исследование не найдено")
+        except research.ResearchActorMismatch:
+            return JSONResponse({"detail": "Редакторская сессия изменилась", "code": "research_actor_mismatch"}, status_code=409, headers=_PRIVATE_HEADERS)
+        except research.ResearchConflict:
+            return _error(409, "Сессия или версия изменилась. Проверьте текущие данные.")
+        except (ValueError, TypeError, RecursionError):
+            return _error(422, "Проверьте параметры исследования")
+        except SQLAlchemyError:
+            return _error(503, "Исследования временно недоступны")
+        if operation is research.create:
+            result, created = result
+            return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
+        return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.get("/researches")
+    async def list_research(request: Request):
+        return await research_response(request, "read", research.list_research, query=True)
+
+    @router.get("/researches/types")
+    async def research_types(request: Request):
+        def page(db, owner, params):
+            if set(params) - {"before"}:
+                raise ValueError()
+            return list_registry(db, "publication-types", params.get("before"))
+        return await research_response(request, "read", page, query=True)
+
+    @router.post("/researches")
+    async def create_research(request: Request):
+        return await research_response(request, "create", research.create, body=True)
+
+    @router.get("/researches/{uid}")
+    async def get_research(request: Request, uid: str):
+        return await research_response(request, "read", research.read, uid)
+
+    @router.put("/researches/{uid}")
+    async def change_research(request: Request, uid: str):
+        return await research_response(request, "write", research.change, uid, body=True)
+
+    @router.get("/researches/{uid}/history")
+    async def research_history(request: Request, uid: str):
+        def page(db, owner, raw, params):
+            if set(params) - {"before"}:
+                raise ValueError()
+            return research.history(db, owner, raw, params.get("before"))
+        return await research_response(request, "read", page, uid, query=True)
+
+    @router.get("/researches/{uid}/history/{version}")
+    async def research_revision(request: Request, uid: str, version: str):
+        if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
+            return _error(422, "Некорректная версия")
+        return await research_response(request, "read", research.revision, uid, int(version))
 
     @router.post("/drafts")
     async def post_draft(request: Request):

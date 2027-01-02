@@ -419,7 +419,7 @@ class PublicPagesHTTPContract(TestCase):
         mark=uuid4().hex;names=['root','child','leaf','peer','hidden','privatechild','privateleaf']
         ids={name:uuid4() for name in names};slugs={name:name+'-'+mark for name in names}
         pubs={name:uuid4() for name in ('child','leaf','privateleaf')}
-        articles={name:'article-'+name+'-'+mark for name in pubs}
+        articles={name:'article-'+uid.hex for name,uid in pubs.items()}
         alias='alias-'+mark
         with engine.begin() as conn:
             for name,parent,visible,order,title in [

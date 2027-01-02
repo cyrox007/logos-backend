@@ -82,7 +82,7 @@ class ResearchRegistry(TestCase):
         call('POST',base,403,payload,origin_header='https://invalid.example')
         call('POST',base,403,payload,account=2)
         self.assertEqual(call('POST',base,409,payload,account=1,actor=str(owners[0]))['code'],'research_actor_mismatch')
-        for bad in ({**payload,'priority':True},{**payload,'status':'archived'},{**payload,'type_id':str(uuid4())},{**payload,'title':' '},{**payload,'overview':'x'*16001}):
+        for bad in ({**payload,'priority':True},{**payload,'status':'archived'},{**payload,'type_id':str(uuid4())},{**payload,'title':' ','initial_intent':' '},{**payload,'overview':'x'*16001}):
             call('POST',base,422,bad)
         self.assertEqual(snap(),before)
         types=call('GET',base+'/types',200)['items'];self.assertTrue(types)
@@ -113,6 +113,16 @@ class ResearchRegistry(TestCase):
         archived=call('PUT',entry,200,{'operation':'archive','expected_version':2});self.assertEqual((archived['status'],archived['previous_status']),('archived','collecting'))
         call('PUT',entry,409,{**update,'expected_version':3})
         restored=call('PUT',entry,200,{'operation':'restore','expected_version':3});self.assertEqual((restored['status'],restored['previous_status'],restored['version']),('collecting',None,4))
+        blank={**payload,'uid':str(uuid4()),'title':'','initial_intent':'Первоначальный замысел без названия','priority':100}
+        unnamed=call('POST',base,201,blank);self.assertEqual(unnamed['title'],'');self.assertEqual(unnamed['initial_intent'],blank['initial_intent'])
+        blanklist=call('GET',base+'?priority=100',200)['items'];self.assertEqual(blanklist[0]['label'],blank['initial_intent'])
+        self.assertEqual(call('POST',base,200,blank),unnamed)
+        named=call('PUT',base+'/'+blank['uid'],200,{'operation':'revise','expected_version':1,'fields':{k:('Название позже' if k=='title' else blank[k]) for k in editable}})
+        self.assertEqual((named['title'],named['initial_intent'],named['version']),('Название позже',blank['initial_intent'],2))
+        self.assertEqual(call('GET',base+'/'+blank['uid']+'/history/1',200),unnamed)
+        only_title={**payload,'uid':str(uuid4()),'title':'Только название','initial_intent':''}
+        call('POST',base,201,only_title)
+        call('PUT',base+'/'+only_title['uid'],422,{'operation':'revise','expected_version':1,'fields':{k:('' if k=='title' else only_title[k]) for k in editable}})
         for i in range(31):
             call('POST',base,201,{**payload,'uid':str(uuid4()),'title':f'{marker}-{i}','priority':50})
         page=call('GET',base+'?priority=50',200);self.assertEqual(len(page['items']),30);self.assertTrue(page['before'])

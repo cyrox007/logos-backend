@@ -33,7 +33,7 @@ def upgrade():
         sa.CheckConstraint(f'status IN ({STATES})', name='ck_research_status'),
         sa.CheckConstraint(f"(status='archived' AND previous_status IS NOT NULL AND previous_status IN ({STATES}) AND previous_status<>'archived') OR (status<>'archived' AND previous_status IS NULL)", name='ck_research_archive'),
         sa.CheckConstraint('priority BETWEEN 0 AND 100', name='ck_research_priority'),
-        sa.CheckConstraint("version > 0 AND creation_hash ~ '^[0-9a-f]{64}$' AND length(title)>0", name='ck_research_version'))
+        sa.CheckConstraint("version > 0 AND creation_hash ~ '^[0-9a-f]{64}$' AND (length(btrim(title))>0 OR length(btrim(initial_intent))>0)", name='ck_research_version'))
     op.create_index('ix_research_owner_updated', 'researches', ['owner_uid','updated_at','id'])
     op.create_index('ix_research_owner_status_updated', 'researches', ['owner_uid','status','updated_at','id'])
     op.create_table('research_revisions',

@@ -5,7 +5,7 @@ import json
 from uuid import UUID
 
 from sqlalchemy import (DateTime, Integer, SmallInteger, Uuid, column, table, select, insert,
-                        update, func, tuple_)
+                        update, func, tuple_, case)
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from components.editorial_drafts import _creation_uid
 from components.editorial_metadata import PUBLICATION_TYPES
@@ -64,8 +64,12 @@ def _validate(db, payload, *, initial=False):
     values = dict(payload)
     for key in fields & TEXT_LIMITS.keys():
         value=values[key]
-        if not isinstance(value,str) or len(value)>TEXT_LIMITS[key] or '\0' in value or any(0xD800<=ord(c)<=0xDFFF for c in value) or (key=='title' and not value.strip()):
+        if not isinstance(value,str) or len(value)>TEXT_LIMITS[key] or '\0' in value or any(0xD800<=ord(c)<=0xDFFF for c in value):
             raise ValueError('Некорректный текст исследования')
+    if not values['title'].strip():
+        values['title'] = ''
+    if initial and not (values['title'] or values['initial_intent'].strip()):
+        raise ValueError('Укажите название или первоначальный замысел')
     if values['status'] not in STATES[:-1]:
         raise ValueError('Некорректное состояние')
     priority=values['priority']
@@ -120,6 +124,8 @@ def change(db, owner, raw, payload):
         if row['status']=='archived':
             raise ResearchConflict()
         values=_validate(db,payload['fields'])
+        if not (values['title'] or row['initial_intent'].strip()):
+            raise ValueError('Укажите название или первоначальный замысел')
     elif operation in ('archive','restore') and set(payload)=={'operation','expected_version'}:
         archived=row['status']=='archived'
         if archived!=(operation=='restore'):
@@ -138,7 +144,8 @@ def change(db, owner, raw, payload):
 def list_research(db, owner, params):
     if set(params)-{'status','priority','before'}:
         raise ValueError('Некорректный фильтр')
-    query=select(RESEARCH.c.id,RESEARCH.c.title,RESEARCH.c.status,RESEARCH.c.priority,RESEARCH.c.version,RESEARCH.c.updated_at).where(RESEARCH.c.owner_uid==owner)
+    label=case((RESEARCH.c.title=='',func.left(func.ltrim(RESEARCH.c.initial_intent),120)),else_=RESEARCH.c.title).label('label')
+    query=select(RESEARCH.c.id,RESEARCH.c.title,label,RESEARCH.c.status,RESEARCH.c.priority,RESEARCH.c.version,RESEARCH.c.updated_at).where(RESEARCH.c.owner_uid==owner)
     state=params.get('status')
     if state is not None:
         if state not in STATES:

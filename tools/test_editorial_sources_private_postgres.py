@@ -9,6 +9,7 @@ from unittest import TestCase
 from uuid import uuid4
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine,text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
@@ -146,9 +147,11 @@ class PrivateSources(TestCase):
         # Hosted CI has actual PG client binaries. Restore only this disposable
         # synthetic DB into another uniquely named local *_test database.
         if os.environ.get('LOGOS_TEST_BACKUP_RESTORE')=='1':
+            script=ScriptDirectory.from_config(Config('alembic.ini'));head=script.get_current_head()
+            self.assertIn('logos_0027_private_sources',[r.revision for r in script.iterate_revisions(head,'base')])
             with engine.connect() as c:
                 expected_heads=c.scalars(text('SELECT version_num FROM alembic_version')).all()
-            self.assertEqual(len(expected_heads),1)
+            self.assertEqual(expected_heads,[head])
             restored='logos_sources_'+uuid4().hex+'_test'
             admin=create_engine(target.set(database='postgres'),isolation_level='AUTOCOMMIT')
             env={**os.environ,'PGPASSWORD':target.password or ''}

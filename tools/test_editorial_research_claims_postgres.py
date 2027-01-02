@@ -20,7 +20,7 @@ class Claims(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'));self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
         scripts=ScriptDirectory.from_config(Config('alembic.ini'))
-        self.assertEqual(scripts.get_revision('logos_0028_research_claims').down_revision,'logos_0027_private_sources')
+        self.assertEqual(scripts.get_revision('logos_0028_research_claims').down_revision,'logos_ai09_external_grants')
         with engine.connect() as c:self.assertEqual(c.scalars(text('SELECT version_num FROM alembic_version')).all(),[scripts.get_current_head()])
         self.assertIn('logos_0028_research_claims',[r.revision for r in scripts.walk_revisions()])
         owners=[uuid4(),uuid4(),uuid4()];tokens=[];source=uuid4();marker='private-claim-'+uuid4().hex
@@ -91,5 +91,5 @@ class Claims(TestCase):
         call('PUT',entry,409,{**values,'expected_version':2})
         self.assertEqual(call('GET',notes+'/'+note['id']+'/history/1',200),original);self.assertEqual(call('GET',notes+'/'+note['id'],200)['content'],'Newer revision')
         call('GET',pub+'/researches/'+a+'/claims',404,account=None);self.assertEqual(call('GET',pub+'/publications',200,account=None),initial)
-        with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0027_private_sources')
-        cleanup();command.downgrade(Config('alembic.ini'),'logos_0027_private_sources');command.upgrade(Config('alembic.ini'),'head')
+        with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_ai09_external_grants')
+        cleanup();command.downgrade(Config('alembic.ini'),'logos_ai09_external_grants');command.upgrade(Config('alembic.ini'),'head')

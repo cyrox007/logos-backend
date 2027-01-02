@@ -55,6 +55,8 @@ jobs:
         run: |
           python -m unittest discover -s tools -p 'test_logos_contract_fixture.py' -v
           python -m unittest discover -s tools -p 'test_editor_entry_path.py' -v
+      - name: Verify the local-only Sites adapter reference (synthetic transport)
+        run: node --test tools/test_ai09_sites_adapter.mjs
       - name: Apply migrations and verify editor over local HTTPS
         shell: bash
         env:
@@ -181,6 +183,19 @@ jobs:
             --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
           LOGOS_FRONTEND_EDITOR=0 python -m unittest discover -s tools -p 'test_editor_entry_path_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           unset LOGOS_EDITOR_PATH
+
+          # AI09 default off on the preceding non-editor public process.
+          test "$(curl -q --noproxy '*' --cacert "$LOGOS_EDITOR_TEST_CERT" -s -o /dev/null -w '%{http_code}' "$LOGOS_EDITOR_TEST_HTTPS/api/integrations/logos/v1/site-info")" = 404
+          kill "$server"
+          wait "$server" || true
+          server=""
+          LOGOS_EXTERNAL_EDITOR_API=1 LOGOS_FRONTEND_EDITOR=1 \
+            python -m uvicorn app:app --no-proxy-headers --host "$SERVER_ADDR" --port "$SERVER_PORT" \
+              --ssl-certfile "$LOGOS_EDITOR_TEST_CERT" --ssl-keyfile "$work/key.pem" >"$LOGOS_EDITOR_TEST_LOG" 2>&1 &
+          server=$!
+          curl -q --noproxy '*' --fail --silent --show-error --retry 8 --retry-connrefused \
+            --retry-delay 1 --cacert "$LOGOS_EDITOR_TEST_CERT" "$LOGOS_EDITOR_TEST_HTTPS/openapi.json" >/dev/null
+          LOGOS_TEST_BACKUP_RESTORE=1 python -m unittest discover -s tools -p 'test_external_editor_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
 
           # The suite supports optional integration tests; CI must not silently skip them.
           if grep -Eq ' \.\.\. skipped |\(skipped=' "$work/results.txt"; then

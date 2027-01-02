@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision='logos_0028_research_claims'
-down_revision='logos_0027_private_sources'
+down_revision='logos_ai09_external_grants'
 branch_labels=None
 depends_on=None
 

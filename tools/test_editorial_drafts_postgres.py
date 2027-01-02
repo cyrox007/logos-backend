@@ -1149,7 +1149,9 @@ class EditorHTTPContract(TestCase):
         call("GET", 422, path=new_draft + "?view=other", cookie=given_cookie)
         preview_headers, empty_preview = call("GET", 200, path=preview, cookie=given_cookie)
         self.assertEqual(preview_headers["X-Robots-Tag"], "noindex, nofollow")
-        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None})
+        self.assertEqual(json.loads(empty_preview), {**fresh, "title": "Новый материал", "html": "", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None,
+            "readability":{"publication_id":fresh["publication_id"],"version":0,"state_version":0,"policy":"v1","target_words":350,"warning_words":500,"review_words":600,
+                "prose_words":0,"visuals":0,"visual_kinds":{},"max_visual_gap":0,"long_paragraphs":0,"requires_review":False,"issues":[]}})
         _, fresh_list = call("GET", 200, path=drafts, cookie=given_cookie)
         self.assertEqual([item["publication_id"] for item in json.loads(fresh_list)["items"]],
                          [fresh["publication_id"]])
@@ -1184,7 +1186,9 @@ class EditorHTTPContract(TestCase):
         passive = json.loads(saved_preview)
         self.assertEqual(passive, {**fresh, "version": 1, "title": "Новый материал", "published_version":None, "state_version":0, "status":"draft", "category_id":str(category_id), "metadata":None,
                                    "html": passive_prose + '<ol data-logos-block="flow" role="list">'
-                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html + navigation_reading})
+                                           + flow_rows + "</ol><ol><li>Обычный список</li></ol>" + block_html + navigation_reading,
+                                   "readability":{"publication_id":fresh["publication_id"],"version":1,"state_version":0,"policy":"v1","target_words":350,"warning_words":500,"review_words":600,
+                                      "prose_words":20,"visuals":2,"visual_kinds":{"flow":1,"callout":1},"max_visual_gap":13,"long_paragraphs":0,"requires_review":False,"issues":[]}})
         call("GET", 404, path=fresh_public)
         with Session(engine) as db:
             row = db.execute(text("""

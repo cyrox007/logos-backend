@@ -16,6 +16,7 @@ EVENTS = table('publication_editorial_workflow_events',column('id',Integer),colu
     column('action',String),column('actor_uid',Uuid),column('actor_kind',String),column('actor_label',String),column('scheduled_at',DateTime(timezone=True)),
     column('include_images',Boolean),column('note',Text),column('created_at',DateTime(timezone=True)))
 ACTIVE = {'submitted','approved','scheduled'}
+READABILITY_ACTION = 'readability_ack_v1'
 MAX_VERSION = 2_147_483_647
 
 class WorkflowConflict(ValueError):
@@ -66,6 +67,36 @@ def _write(db,pid,current,row,action,status,actor,*,kind='editor',**updates):
         scheduled_at=values['scheduled_at'],include_images=values['include_images'],note=values['note']))
     return _get(db,pid)
 
+def record_readability(db,current,row,actor,reason,*,status=None):
+    """Private, server-generated event. A normal workflow note never counts."""
+    from components.editorial_readability import review_reason
+    reason=review_reason(reason)
+    if not reason:raise ValueError('Укажите основание проверки читабельности')
+    previous=row if row is not None else _get(db,current.publication_id)
+    same=_matches(previous,current)
+    updates={} if same else dict(submitted_by=None,approved_by=None,scheduled_by=None,scheduled_at=None,include_images=False)
+    return _write(db,current.publication_id,current,previous,READABILITY_ACTION,status or previous['status'],actor,note=reason,**updates)
+
+
+def reviewed_readability(db,current,row):
+    """Only a server ack immediately followed by this exact live approval.
+
+    A scheduled row must also retain the exact next schedule event. The caller
+    holds publication row lock; reviewer/scheduler permissions are revalidated
+    before publication independently of this proof.
+    """
+    if not _matches(row,current) or row['status'] not in {'approved','scheduled'} or row['approved_by'] is None:return False
+    approved_version=row['workflow_version']-(1 if row['status']=='scheduled' else 0)
+    versions={approved_version-1,approved_version}
+    if row['status']=='scheduled':versions.add(row['workflow_version'])
+    events={e['workflow_version']:e for e in db.execute(select(EVENTS).where(EVENTS.c.publication_id==current.publication_id,EVENTS.c.workflow_version.in_(versions))).mappings()}
+    def exact(event,action,actor):
+        return bool(event and event['action']==action and event['actor_kind']=='editor' and event['actor_uid']==actor and (event['draft_version'],event['state_version'])==(current.version,current.state_version))
+    ack=events.get(approved_version-1);approved=events.get(approved_version)
+    if not exact(ack,READABILITY_ACTION,row['approved_by']) or not ack['note'].strip() or not exact(approved,'approve',row['approved_by']):return False
+    return row['status']!='scheduled' or exact(events.get(row['workflow_version']),'schedule',row['scheduled_by'])
+
+
 def _json_value(row,key):
     val=row[key]
     return str(val) if isinstance(val,UUID) else val.isoformat() if isinstance(val,datetime) else val
@@ -74,7 +105,7 @@ def _view(db,current,row):
     result=dict(publication_id=str(current.publication_id),draft_version=current.version,state_version=current.state_version,
         workflow_version=row['workflow_version'] if row else 0,status=_status(row,current),required=workflow_required(db),
         reviewed_version=row['draft_version'] if row else None,reviewed_state_version=row['state_version'] if row else None,
-        include_images=bool(row and row['include_images']),scheduled_at=_json_value(row,'scheduled_at') if row else None,
+        include_images=bool(row and row['include_images']),readability_reviewed=reviewed_readability(db,current,row),scheduled_at=_json_value(row,'scheduled_at') if row else None,
         submitted_by=_json_value(row,'submitted_by') if row else None,approved_by=_json_value(row,'approved_by') if row else None,
         scheduled_by=_json_value(row,'scheduled_by') if row else None,note=row['note'] if row else '')
     events=db.execute(select(EVENTS).where(EVENTS.c.publication_id==current.publication_id).order_by(EVENTS.c.id.desc()).limit(30)).mappings().all()
@@ -98,7 +129,10 @@ def _date(value,now):
         raise ValueError('Дата UTC должна быть будущей, не далее года')
     return stamp
 
-def change_workflow(db,pid,token,*,operation,expected_version,expected_state_version,expected_workflow_version,note='',scheduled_at=None,include_images=False):
+def change_workflow(db,pid,token,*,operation,expected_version,expected_state_version,expected_workflow_version,note='',scheduled_at=None,include_images=False,readability_reason=None):
+    from components.editorial_readability import analyze_draft, ReadabilityReviewRequired, review_reason
+    reason=review_reason(readability_reason)
+    if readability_reason is not None and operation!='approve':raise ValueError('Основание читабельности относится только к утверждению')
     actions={'submit':'write','withdraw':'write','approve':'review','reject':'review','schedule':'publish'}
     if not isinstance(operation,str) or operation not in actions or type(include_images) is not bool or not isinstance(note,str) or len(note)>1000:
         raise ValueError('Некорректное решение')
@@ -120,6 +154,10 @@ def change_workflow(db,pid,token,*,operation,expected_version,expected_state_ver
         if operation=='approve' and _requires_media_confirmation(db,current) and not include_images:
             raise PrivateDraftImages('Подтвердите копии иллюстраций проверенной редакции')
         if operation=='reject' and not note:raise ValueError('Укажите причину отклонения')
+        if operation=='approve':
+            report,_=analyze_draft(db,current)
+            if report['requires_review'] and not reason:raise ReadabilityReviewRequired(report)
+            if report['requires_review']:row=record_readability(db,current,row,context.uid,reason)
         row=_write(db,pid,current,row,operation,'approved' if operation=='approve' else 'rejected',context.uid,
             approved_by=context.uid if operation=='approve' else None,include_images=include_images if operation=='approve' else False,note=note)
     elif operation=='withdraw':
@@ -130,6 +168,8 @@ def change_workflow(db,pid,token,*,operation,expected_version,expected_state_ver
     else:
         if state!='approved':raise WorkflowConflict('Нужно подтвердить актуальную редакцию')
         _permission(db,row['approved_by'],'review')
+        report,_=analyze_draft(db,current)
+        if report['requires_review'] and not reviewed_readability(db,current,row):raise ReadabilityReviewRequired(report)
         stamp=_date(scheduled_at,db.scalar(select(func.statement_timestamp())))
         if _requires_media_confirmation(db,current) and (not row['include_images'] or not include_images):
             raise PrivateDraftImages('Подтвердите публикацию копий иллюстраций')
@@ -153,6 +193,7 @@ def run_due_schedules(db,*,limit=20):
     """Operator-controlled bounded invocation; no daemon or HTTP route. Commit the batch after return."""
     if type(limit) is not int or not 1<=limit<=100:raise ValueError('Лимит 1–100')
     from components.editorial_drafts import _publish_locked
+    from components.editorial_readability import ReadabilityReviewRequired
     due=db.execute(select(WORKFLOW.c.publication_id).where(WORKFLOW.c.status=='scheduled',
         WORKFLOW.c.scheduled_at<=func.statement_timestamp()).order_by(WORKFLOW.c.scheduled_at,WORKFLOW.c.publication_id).limit(limit)).scalars().all()
     results=[]
@@ -172,10 +213,13 @@ def run_due_schedules(db,*,limit=20):
         try:
             with db.begin_nested():
                 eligible()
-                _publish_locked(db,current,include_images=row['include_images'],revalidate=eligible)
+                _publish_locked(db,current,include_images=row['include_images'],revalidate=eligible,readability_reviewed=reviewed_readability(db,current,row))
         except WorkflowConflict:
             # Contended roles are not revoked: leave pending for next explicit invocation.
             results.append((pid,'busy'));continue
+        except ReadabilityReviewRequired:
+            _write(db,pid,current,row,'failed','failed',None,kind='scheduler',note='Не подтверждена читабельность точной редакции; требуется новая проверка')
+            results.append((pid,'failed'));continue
         except (EditorPermissionDenied,ValueError,DraftNotFound,PrivateDraftImages,DraftImageInvalid):
             _write(db,pid,current,row,'failed','failed',None,kind='scheduler',note='Отозван допуск или не выполнены условия публикации')
             results.append((pid,'failed'));continue

@@ -55,6 +55,7 @@ jobs:
         run: |
           python -m unittest discover -s tools -p 'test_logos_contract_fixture.py' -v
           python -m unittest discover -s tools -p 'test_editor_entry_path.py' -v
+          python -m unittest discover -s tools -p 'test_editorial_readability.py' -v
           python -m unittest discover -s tools -p 'test_public_rubric_visibility.py' -v
       - name: Verify the local-only Sites adapter reference (synthetic transport)
         run: node --test tools/test_ai09_sites_adapter.mjs

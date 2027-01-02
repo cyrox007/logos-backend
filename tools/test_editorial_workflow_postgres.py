@@ -205,3 +205,114 @@ class WorkflowContract(TestCase):
             result=publish_draft(db,pid,expected_version=current.version,expected_state_version=current.state_version,editor_token=self.tokens['editor'])
             self.assertEqual(result.published_version,current.version)
         self.assertEqual(self.count_published(pid),1)
+
+    def long_draft(self, content=None):
+        d=self.draft()
+        with Session(self.engine) as db,db.begin():
+            return save_draft(db,d.publication_id,expected_version=d.version,editor_uid=self.users['author'],title='Первичный источник',content=content if content is not None else '<p>'+' '.join(['слово']*601)+'</p>')
+
+    def test_readability_direct_exact_version_private_and_no_rewrite(self):
+        d=self.long_draft();pid=d.publication_id;p='/drafts/'+str(pid)
+        self.call('GET',p+'/readability',401);self.call('GET',p+'/readability',403,'chief',origin='https://outside.test')
+        other=self.draft('editor');self.call('GET','/drafts/'+str(other.publication_id)+'/readability',404,'author')
+        report=self.call('GET',p+'/readability',200,'author')
+        self.assertEqual((d.version,d.state_version,601,True),(report['version'],report['state_version'],report['max_visual_gap'],report['requires_review']))
+        preview=self.call('GET',p+'?view=preview',200,'author');self.assertIn('data-logos-readability=',preview['html'])
+        self.assertEqual(report,preview['readability'])
+        payload={'expected_version':d.version,'expected_state_version':d.state_version}
+        self.call('POST',p+'/publish',403,'author',{**payload,'readability_reason':'Не изменяем источник'})
+        failure=self.call('POST',p+'/publish',422,'editor',payload);self.assertEqual(failure['code'],'readability_review_required')
+        self.assertEqual(self.count_published(pid),0);self.assertEqual(self.call('GET',p+'/workflow',200,'chief')['history'],[])
+        self.call('POST',p+'/publish',409,'editor',{**payload,'expected_version':d.version-1,'readability_reason':'Устаревший текст'})
+        approved=self.call('POST',p+'/publish',200,'editor',{**payload,'readability_reason':'Сохраняем неизменный первоисточник'})
+        history=self.call('GET',p+'/workflow',200,'chief')['history']
+        self.assertEqual([x['action'] for x in history],['publish','readability_ack_v1'])
+        self.assertEqual((history[1]['actor_uid'],history[1]['draft_version'],history[1]['state_version'],history[1]['note']),(str(self.users['editor']),d.version,d.state_version,'Сохраняем неизменный первоисточник'))
+        with Session(self.engine) as db:
+            self.assertEqual(read_draft(db,pid).content,d.content)
+            slug=db.scalar(text('SELECT slug FROM publications WHERE id=:pid'),{'pid':pid})
+        with self.opener.open(self.origin+'/api/public/v1/sites/logos/publications/'+slug,timeout=10) as public:
+            raw=public.read();self.assertEqual(public.status,200);self.assertNotIn(b'data-logos-readability',raw);self.assertNotIn(b'readability_reason',raw);self.assertNotIn('Сохраняем неизменный первоисточник'.encode(),raw)
+        # Already-published version is idempotent. Withdraw changes state and
+        # does not carry the old exception to a new publication action.
+        self.call('POST',p+'/publish',200,'editor',{'expected_version':d.version,'expected_state_version':approved['state_version']})
+        withdrawn=self.call('POST',p+'/lifecycle',200,'editor',{'operation':'withdraw','expected_version':d.version,'expected_state_version':approved['state_version']})
+        self.call('POST',p+'/publish',422,'editor',{'expected_version':d.version,'expected_state_version':withdrawn['state_version']})
+
+    def test_readability_review_schedule_ack_and_revocation(self):
+        d=self.long_draft();pid=d.publication_id;p='/drafts/'+str(pid)+'/workflow'
+        self.call('POST',p,200,'author',self.payload('submit',d))
+        rejected=self.call('POST',p,422,'chief',self.payload('approve',d,1,note='Обычная заметка не является подтверждением'))
+        self.assertEqual(rejected['code'],'readability_review_required')
+        self.call('POST',p,403,'editor',self.payload('approve',d,1,readability_reason='Недостаточно прав'))
+        reviewed=self.call('POST',p,200,'chief',self.payload('approve',d,1,note='Обзор проверен',readability_reason='Первоисточник без переписывания'))
+        self.assertTrue(reviewed['readability_reviewed']);self.assertEqual(reviewed['workflow_version'],3)
+        self.assertEqual([x['action'] for x in reviewed['history']][:3],['approve','readability_ack_v1','submit'])
+        scheduled=self.call('POST',p,200,'editor',self.payload('schedule',d,3,scheduled_at=self.future()));self.assertTrue(scheduled['readability_reviewed'])
+        self.due(pid)
+        with Session(self.engine) as db,db.begin():self.assertIn((pid,'published'),run_due_schedules(db))
+        self.assertEqual(self.count_published(pid),1)
+        d=self.long_draft();pid=d.publication_id;p='/drafts/'+str(pid)+'/workflow'
+        self.call('POST',p,200,'author',self.payload('submit',d));self.call('POST',p,200,'chief',self.payload('approve',d,1,readability_reason='Проверено'));self.call('POST',p,200,'editor',self.payload('schedule',d,3,scheduled_at=self.future()))
+        with self.engine.begin() as db:db.execute(text('UPDATE editor_grants SET blocked=true WHERE user_uid=:uid'),{'uid':self.users['chief']})
+        self.due(pid)
+        with Session(self.engine) as db,db.begin():self.assertIn((pid,'failed'),run_due_schedules(db))
+        self.assertEqual(self.count_published(pid),0)
+
+    def test_readability_previous_schedule_not_implicit_ack_and_stale_version(self):
+        d=self.long_draft();pid=d.publication_id;p='/drafts/'+str(pid)+'/workflow'
+        self.call('POST',p,200,'author',self.payload('submit',d));self.call('POST',p,200,'chief',self.payload('approve',d,1,readability_reason='Прежняя редакция'))
+        with Session(self.engine) as db,db.begin():
+            new=save_draft(db,pid,expected_version=d.version,editor_uid=self.users['author'],title='Новая редакция',content=d.content+'<p>Дополнение</p>')
+        self.assertFalse(self.call('GET',p,200,'chief')['readability_reviewed'])
+        self.call('POST',p,409,'editor',self.payload('schedule',d,3,scheduled_at=self.future()))
+        self.call('POST',p,409,'editor',self.payload('schedule',new,3,scheduled_at=self.future()))
+        self.call('POST','/drafts/'+str(pid)+'/publish',422,'editor',{'expected_version':new.version,'expected_state_version':new.state_version})
+        # Simulate a pre-feature schedule for the current long text. No event
+        # with the server-only acknowledgement action exists for this version.
+        legacy=self.draft();self.schedule(legacy);legacy_pid=legacy.publication_id
+        with self.engine.begin() as db:
+            db.execute(text('UPDATE publication_draft_revisions SET content=:content WHERE publication_id=:pid AND version=:v'),{'pid':legacy_pid,'v':legacy.version,'content':d.content})
+        self.due(legacy_pid)
+        with Session(self.engine) as db,db.begin():self.assertIn((legacy_pid,'failed'),run_due_schedules(db))
+        self.assertEqual(self.count_published(legacy_pid),0)
+
+    def test_readability_imported_notes_and_parallel_publication_gates(self):
+        from pathlib import Path
+        from tools.parallel_lane_fixture import full_scale_parallel
+        fixture=Path(__file__).parent/'fixtures'/'readability'
+        md=(fixture/'markdown.html').read_text(encoding='utf-8')
+        docx=(fixture/'docx.html').read_text(encoding='utf-8')
+        prose='<p>'+' '.join(['слово']*310)+'</p>'
+        figure=full_scale_parallel().split('</figure>',1)[0]+'</figure>'
+        for source,expect_words,visuals in ((md,490,0),(prose+figure+prose,620,1)):
+            d=self.long_draft(source);p='/drafts/'+str(d.publication_id)
+            metrics=self.call('GET',p+'/readability',200,'author')
+            self.assertEqual((expect_words,visuals,False),(metrics['prose_words'],metrics['visuals'],metrics['requires_review']))
+            preview=self.call('GET',p+'?view=preview',200,'author')
+            self.assertEqual(preview['readability'],metrics)
+            self.call('POST',p+'/publish',200,'editor',{'expected_version':d.version,'expected_state_version':d.state_version})
+            self.assertEqual(self.count_published(d.publication_id),1)
+            with Session(self.engine) as db:self.assertEqual(read_draft(db,d.publication_id).content,source)
+        # Native DOCX note references remain non-blocking through exact approval,
+        # schedule and the existing explicit due-job authorization path.
+        d=self.long_draft(docx);p='/drafts/'+str(d.publication_id)+'/workflow'
+        report=self.call('GET',p.removesuffix('/workflow')+'/readability',200,'author')
+        self.assertEqual((490,False),(report['prose_words'],report['requires_review']))
+        self.call('POST',p,200,'author',self.payload('submit',d))
+        self.call('POST',p,200,'chief',self.payload('approve',d,1))
+        self.call('POST',p,200,'editor',self.payload('schedule',d,2,scheduled_at=self.future()))
+        self.due(d.publication_id)
+        with Session(self.engine) as db,db.begin():self.assertIn((d.publication_id,'published'),run_due_schedules(db))
+        self.assertEqual(self.count_published(d.publication_id),1)
+        # Invalid dependency/reference never earns credit; no automatic bypass
+        # on publication or approval, no change to the saved working content.
+        for source in (md.replace('<a href="#md-ref-2">↩</a>',''),prose+figure.replace('flow-lane"','invalid"',1)+prose):
+            d=self.long_draft(source);p='/drafts/'+str(d.publication_id)
+            report=self.call('GET',p+'/readability',200,'author')
+            self.assertTrue(report['requires_review']);self.assertGreater(report['max_visual_gap'],600)
+            failure=self.call('POST',p+'/publish',422,'editor',{'expected_version':d.version,'expected_state_version':d.state_version})
+            self.assertEqual(failure['code'],'readability_review_required')
+            self.call('POST',p+'/workflow',200,'author',self.payload('submit',d))
+            self.call('POST',p+'/workflow',422,'chief',self.payload('approve',d,1))
+            self.assertEqual(self.count_published(d.publication_id),0)

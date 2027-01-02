@@ -21,6 +21,7 @@ from components.editor_entry_settings import current_entry, read_entry, write_en
 from components.auth import editor_admin
 from components import editorial_article_import as article_import
 from components import editorial_research as research
+from components import editorial_notes as notes
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1093,7 +1094,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:
             return _error(503, "Исследования временно недоступны")
-        if operation is research.create:
+        if operation in (research.create, notes.create):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
@@ -1135,6 +1136,32 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
             return _error(422, "Некорректная версия")
         return await research_response(request, "read", research.revision, uid, int(version))
+
+    @router.get("/notes")
+    async def list_notes(request: Request):
+        return await research_response(request, "read", notes.list_notes, query=True)
+
+    @router.post("/notes")
+    async def create_note(request: Request):
+        return await research_response(request, "create", notes.create, body=True)
+
+    @router.get("/notes/{uid}")
+    async def read_note(request: Request, uid: str):
+        return await research_response(request, "read", notes.read, uid)
+
+    @router.put("/notes/{uid}")
+    async def change_note(request: Request, uid: str):
+        return await research_response(request, "write", notes.change, uid, body=True)
+
+    @router.get("/notes/{uid}/history")
+    async def note_history(request: Request, uid: str):
+        return await research_response(request, "read", notes.history, uid, query=True)
+
+    @router.get("/notes/{uid}/history/{version}")
+    async def note_revision(request: Request, uid: str, version: str):
+        if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
+            return _error(422, "Некорректная версия")
+        return await research_response(request, "read", notes.revision, uid, int(version))
 
     @router.post("/drafts")
     async def post_draft(request: Request):

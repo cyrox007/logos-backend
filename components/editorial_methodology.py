@@ -58,6 +58,19 @@ def _revision(db,owner,kind,raw,version):
     return snapshot
 
 
+def _method_view(db,owner,kind,snapshot):
+    # The historical direction identity/label is resolved from its immutable
+    # pinned revision. Current label/status are explicit, not snapshot values.
+    if kind!='methodology':return snapshot
+    ref=None
+    if snapshot['direction_id'] is not None:
+        current=_get(db,owner,'direction',snapshot['direction_id'])
+        pinned=_revision(db,owner,'direction',snapshot['direction_id'],snapshot['direction_version'])
+        ref={'pinned_name':pinned['name'],'pinned_version':pinned['version'],
+             'current_name':current['name'],'current_version':current['version'],'current_status':current['status']}
+    return {**snapshot,'direction_reference':ref}
+
+
 def _string(value,limit,required=False):
     if not isinstance(value,str) or len(value)>limit or '\0' in value or any(0xD800<=ord(c)<=0xDFFF for c in value) or (required and not value.strip()):raise ValueError()
     return value
@@ -90,7 +103,7 @@ def _validate(db,owner,kind,payload):
 def _record(db,owner,kind,row):
     _,revs,ref,_=_mapping(kind);snapshot=_value(kind,row)
     db.execute(insert(revs).values(**{ref:row['id']},version=row['version'],actor_uid=owner,snapshot=snapshot))
-    return snapshot
+    return _method_view(db,owner,kind,snapshot)
 
 
 def _create(db,owner,kind,payload):
@@ -103,12 +116,12 @@ def _create(db,owner,kind,payload):
     try:row=_get(db,owner,kind,str(uid))
     except ResearchNotFound:raise ResearchConflict() from None
     if row['owner_uid']!=owner or row['creation_hash']!=digest:raise ResearchConflict()
-    return _value(kind,row),False
+    return _method_view(db,owner,kind,_value(kind,row)),False
 
 
 def create_direction(db,owner,payload):return _create(db,owner,'direction',payload)
 def create_methodology(db,owner,payload):return _create(db,owner,'methodology',payload)
-def read(db,owner,kind,raw):return _value(kind,_get(db,owner,kind,raw))
+def read(db,owner,kind,raw):return _method_view(db,owner,kind,_value(kind,_get(db,owner,kind,raw)))
 
 
 def change(db,owner,kind,raw,payload):
@@ -125,7 +138,7 @@ def change(db,owner,kind,raw,payload):
         elif operation=='restore' and status=='archived':values={'status':'active'}
         else:raise ResearchConflict()
     else:raise ValueError()
-    if all(row[k]==v for k,v in values.items()):return _value(kind,row)
+    if all(row[k]==v for k,v in values.items()):return _method_view(db,owner,kind,_value(kind,row))
     updated=db.execute(update(target).where(target.c.id==row['id'],target.c.owner_uid==owner).values(**values,version=row['version']+1,updated_at=func.clock_timestamp()).returning(*target.c)).mappings().one()
     return _record(db,owner,kind,updated)
 
@@ -158,7 +171,7 @@ def history(db,owner,kind,raw,params):
     return {'items':[{'version':r['version'],'created_at':_time(r['created_at']),'status':r['status']} for r in rows[:PAGE]],'before':str(rows[PAGE-1]['version']) if len(rows)>PAGE else None}
 
 
-def revision(db,owner,kind,raw,version):return _revision(db,owner,kind,raw,version)
+def revision(db,owner,kind,raw,version):return _method_view(db,owner,kind,_revision(db,owner,kind,raw,version))
 
 
 def _pin_fields(kind):return ('direction_id','direction_version') if kind=='direction' else ('methodology_id','methodology_revision')

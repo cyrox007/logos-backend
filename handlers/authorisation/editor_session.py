@@ -382,7 +382,7 @@ def _history(token, publication_id, *, before=None, version=None):
         return result
 
 
-def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None):
+def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None, external_enabled=False):
     editor_path = validate_editor_entry(editor_path)
     parts = _origin_parts(origin)
     if parts is None:
@@ -402,6 +402,10 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             same_origin_read and not supplied
             and request.headers.getlist("sec-fetch-site") == ["same-origin"]
         )
+
+    if external_enabled:
+        from handlers.authorisation.external_editor import attach_management_routes
+        attach_management_routes(router, allowed, _COOKIE)
 
     async def login_response(request, fields, limit):
         if not allowed(request):

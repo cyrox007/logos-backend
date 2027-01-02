@@ -8,19 +8,22 @@ DOCX_MIME='application/vnd.openxmlformats-officedocument.wordprocessingml.docume
 MAX_MANIFEST=2*1024*1024
 
 
-def convert(db,raw):
+def convert(db,raw,target="publication-draft"):
     # Existing M13.3 exact parser: no external relationship fetch or XML DTD,
     # only one declared OOXML layer, explicit unsupported structure.
     from tools.prepare_private_docx import Converter,read_archive,DocxDiagnostic
-    require(0<len(raw)<=DOCX_MAX_BYTES)
+    require(target in ('publication-draft','note') and 0<len(raw)<=DOCX_MAX_BYTES)
     require(db.scalar(text('SELECT pg_try_advisory_xact_lock(485921,1354)')),'import_docx_busy')
     try:
-        html,manifest=Converter(read_archive(raw),'publication-draft').convert()
+        html,manifest=Converter(read_archive(raw),target).convert()
     except DocxDiagnostic as exc:
         # Only the parser's fixed documented diagnostic code; no XML path,
         # exception text, URLs, source content or identifier.
         from components.editorial_article_import import ImportError
         raise ImportError('import_docx_unsupported',reason=exc.reason) from None
+    if target=='note' and (manifest['media'] or manifest['image_refs']):
+        from components.editorial_article_import import ImportError
+        raise ImportError('import_docx_unsupported',reason='note_images_unsupported')
     require(len(json.dumps(manifest,ensure_ascii=False,sort_keys=True).encode())<=MAX_MANIFEST)
     return {'source_sha256':sha256(raw).hexdigest(),'original_size':len(raw),'canonical_sha256':sha256(html.encode()).hexdigest(),
             'conversion_sha256':digest(manifest),'canonical_html':html,'manifest':manifest}

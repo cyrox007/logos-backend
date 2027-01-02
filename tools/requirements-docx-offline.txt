@@ -1,0 +1,2 @@
+# Offline preparer only; not a production dependency.
+defusedxml==0.7.1

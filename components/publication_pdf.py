@@ -505,27 +505,50 @@ def get_public_pdf(request:Request,slug:str):
 def get_public_course_pdf(request:Request,slug:str):
     from handlers.main import handlers as api
     from handlers.main.public_pages import site_origin
-    from components.editorial_collections import public_collection
+    from components.editorial_collections import public_collection,course_manifest,PDF_VOLUME_SIZE
+    from components.editorial_metadata import RegistryConflict
+    from hashlib import md5
     from urllib.parse import quote
-    if request.query_params.multi_items():return _error(422,'Некорректные параметры PDF')
+    pairs=request.query_params.multi_items();params=dict(pairs)
+    volume=None;expected=None
+    if pairs:
+        if len(pairs)!=2 or set(params)!={'volume','expected_revision'} or not re.fullmatch(r'[1-9][0-9]?',params['volume']) or not re.fullmatch(r'[0-9a-f]{64}',params['expected_revision']):
+            return _error(422,'Укажите номер тома и актуальную редакцию пособия')
+        volume=int(params['volume']);expected=params['expected_revision']
     if not _SLOT.acquire(blocking=False):return _error(429,'Подготовка PDF занята',**{'Retry-After':'3'})
     try:
         deadline=monotonic()+MAX_SECONDS;chapters=[];images={};size=0
         with api._public_db() as db:
             item=public_collection(db,slug)
             if not item or item['kind']!='course':raise PdfNotFound
-            if sum(len(section['items']) for section in item['sections'])>24:raise PdfLimit('Не более 24 глав в одной выгрузке')
-            for section in item['sections']:
-                for target in section['items']:
-                    chapter,url,html,blobs,cover=_load_snapshot(target['slug'],None,deadline,db=db)
-                    size+=len(html.encode('utf-8'));images.update(blobs)
-                    if size>MAX_HTML_BYTES or sum(len(blob[0]) for blob in images.values())>MAX_IMAGE_BYTES:raise PdfLimit('Пособие превышает допустимый объём PDF')
-                    chapters.append((section['title'],chapter,url,html,cover));_check(deadline)
+            revision,sequence=course_manifest(db,item)
+            if volume is None:
+                if len(sequence)>24:raise PdfLimit('Не более 24 глав в одной выгрузке. Выберите том пособия.')
+                selected=sequence
+            else:
+                if revision!=expected:raise PdfConflict('Состав или редакция пособия изменились. Откройте актуальную страницу.')
+                start=(volume-1)*PDF_VOLUME_SIZE
+                if start>=len(sequence):raise PdfNotFound
+                selected=sequence[start:start+PDF_VOLUME_SIZE]
+            for section,target,(version,legacy_hash) in selected:
+                chapter,url,html,blobs,cover=_load_snapshot(target['slug'],version,deadline,db=db)
+                # Revalidate the exact projected public chapter even for legacy
+                # rows without a publication version and concurrent withdrawals.
+                if (str(chapter['id'])!=target['id'] or chapter['title']!=target['title']
+                    or chapter.get('published_version')!=version
+                    or (version is None and md5((chapter['content'] or '').encode(),usedforsecurity=False).hexdigest()!=legacy_hash)):
+                    raise PdfConflict('Редакция главы изменилась. Откройте актуальную страницу.')
+                size+=len(html.encode('utf-8'));images.update(blobs)
+                if size>MAX_HTML_BYTES or sum(len(blob[0]) for blob in images.values())>MAX_IMAGE_BYTES:raise PdfLimit('Том превышает допустимый объём PDF. Скачайте отдельные статьи.')
+                chapters.append((section['title'],chapter,url,html,cover));_check(deadline)
         if not chapters:raise PdfNotFound
         canonical=site_origin()+'/projects/'+quote(item['slug'],safe='')
+        if volume is not None:item={**item,'title':item['title']+f' — том {volume}'}
         content=_render_bounded(item,canonical,chapters,images,None,deadline)
-    except PdfNotFound:return _error(404,'Пособие или опубликованные главы не найдены')
+    except PdfNotFound:return _error(404,'Пособие, том или опубликованные главы не найдены')
+    except PdfConflict as exc:return _error(409,str(exc))
     except (PdfLimit,DraftImageInvalid) as exc:return _error(422,str(exc))
-    except (PdfUnavailable,SQLAlchemyError,ImportError):return _error(503,'PDF временно недоступен')
+    except (PdfUnavailable,SQLAlchemyError,ImportError,RegistryConflict):return _error(503,'PDF временно недоступен')
     finally:_SLOT.release()
-    return Response(content,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{item["slug"]}.pdf"','Cache-Control':'no-store, private','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'})
+    filename=item['slug']+(f'-volume-{volume}' if volume is not None else '')
+    return Response(content,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{filename}.pdf"','Cache-Control':'no-store, private','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'})

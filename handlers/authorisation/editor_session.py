@@ -203,10 +203,15 @@ def _draft(token, publication_id, payload=None, *, preview=False):
         return result
 
 
-def _registry(token, kind, before=None, payload=None, identifier=None):
+def _registry(token, kind, before=None, payload=None, identifier=None, expected_actor=None):
     with Database.connect_database(editor=True) as db, db.begin():
-        require_editor_permission(db, token, "read" if payload is None and kind != "collections" else "category")
+        context = require_editor_permission(db, token, "read" if payload is None and kind != "collections" else "category")
+        if expected_actor is not None and context.uid != expected_actor:
+            raise research.ResearchActorMismatch()
         result = list_registry(db, kind, before) if payload is None else write_registry(db, kind, payload, identifier)
+        if expected_actor is not None:
+            after=require_editor_permission(db,token,"category")
+            if after.uid!=expected_actor:raise research.ResearchActorMismatch()
         resolve_editor(db, token)
         return result
 
@@ -875,7 +880,15 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             if not isinstance(payload, dict):
                 return _error(422, "Некорректная запись")
         try:
-            item = await run_in_threadpool(_registry, token, kind, query[0][1] if query else None, payload, identifier)
+            expected_actor=None
+            if kind=="collections":
+                actors=request.headers.getlist("x-logos-research-actor")
+                if len(actors)>1 or (payload and payload.get("section_schema")==2 and len(actors)!=1):
+                    raise ValueError()
+                if actors:expected_actor=research._uid(actors[0])
+            item = await run_in_threadpool(_registry, token, kind, query[0][1] if query else None, payload, identifier, expected_actor)
+        except research.ResearchActorMismatch:
+            return JSONResponse({"code":"research_actor_mismatch","detail":"Редакторская сессия изменилась"},status_code=409,headers=_PRIVATE_HEADERS)
         except EditorPermissionDenied:
             return _error(403, "Недостаточно редакционных полномочий")
         except EditorAccessDenied:

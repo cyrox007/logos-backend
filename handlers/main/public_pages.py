@@ -252,7 +252,7 @@ def _article(article, origin):
         for key,label in [('previous','← Предыдущая глава'),('next','Следующая глава →')]:
             row=collection.get(key)
             if row:
-                body+='<p>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),label+': '+row['title'])+'</p>'
+                body+='<p>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),(label+' (предупреждение о спойлерах)' if row.get('spoiler_warning') else label+': '+row['title']))+'</p>'
         body+='</section>'
     if relations.get('terms'):
         body+='<section><h2>Словарные термины</h2><dl>'+''.join('<dt>'+escape(row['term'])+'</dt><dd>'+escape(row['definition'])+'</dd>' for row in relations['terms'])+'</dl></section>'
@@ -351,12 +351,22 @@ class PublicPageHost:
             return self.redirect(path,request)
         description=_plain(item['description'] or item['title'])
         body='<h1>'+escape(item['title'])+'</h1><p>'+escape(description)+'</p>'
+        if any(section.get('id') for section in item['sections']):
+            body+='<nav aria-label="Оглавление цикла"><h2>Оглавление</h2><ul>'+''.join(
+                '<li>'+_link('#cycle-section-'+section['id'],('Раздел со спойлерами '+str(i+1)) if section.get('spoiler_warning') else section['title'])+'</li>'
+                for i,section in enumerate(item['sections']))+'</ul></nav>'
         for section in item['sections']:
-            body+='<h2>'+escape(section['title'])+'</h2><ol>'+''.join('<li>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),row['title'])+'</li>' for row in section['items'])+'</ol>'
+            level=2+section.get('depth',0);anchor=(' id="cycle-section-'+escape(section['id'],quote=True)+'"') if section.get('id') else ''
+            heading=f'<h{level}>'+escape(section['title'])+f'</h{level}>'
+            content=heading+'<ol>'+''.join('<li>'+_link(article_path({'slug':row['slug'],'category':{'slug':row['category_slug']}}),row['title'])+'</li>' for row in section['items'])+'</ol>'
+            body+=('<details'+anchor+'><summary>Предупреждение о спойлерах — показать раздел</summary>'+content+'</details>') if section.get('spoiler_warning') else '<section'+anchor+'>'+content+'</section>'
         if not item['sections']:
             body+='<p>Опубликованных материалов пока нет.</p>'
         elif item['kind']=='course':
-            body+='<p>'+_link('/api/public/v1/sites/logos/collections/'+segment(item['slug'])+'/pdf','Скачать пособие (PDF)')+'</p>'
+            pdf='/api/public/v1/sites/logos/collections/'+segment(item['slug'])+'/pdf'
+            if item.get('pdf_volumes'):
+                body+='<h2>Пособие по томам (PDF)</h2><ul>'+''.join('<li>'+_link(pdf+'?volume='+str(volume['number'])+'&expected_revision='+item['pdf_revision'],f"Том {volume['number']} — глав: {volume['chapter_count']}")+'</li>' for volume in item['pdf_volumes'])+'</ul>'
+            else:body+='<p>'+_link(pdf,'Скачать пособие (PDF)')+'</p>'
         return self.render(request,title=item['title']+' | Logos',description=description,path=path,body=_header(body),structured={'@type':'CollectionPage','name':item['title'],'description':description})
 
     def reference(self,request,identifier,kind):

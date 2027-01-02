@@ -19,6 +19,10 @@ class Config:
     if os.environ.get('LOGOS_EDITOR_DYNAMIC_PATH', '0') not in ('0','1'):
         raise ValueError('Invalid LOGOS_EDITOR_DYNAMIC_PATH')
 
+    EXTERNAL_EDITOR_API_ENABLED: bool = os.environ.get('LOGOS_EXTERNAL_EDITOR_API', '0') == '1'
+    if os.environ.get('LOGOS_EXTERNAL_EDITOR_API', '0') not in ('0','1'):
+        raise ValueError('Invalid LOGOS_EXTERNAL_EDITOR_API')
+
     DB_HOST: str = os.environ.get('DB_HOST')
     DB_PORT: int = os.environ.get('DB_PORT')
     DB_NAME: str = os.environ.get('DB_NAME')

@@ -3,8 +3,8 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = 'logos_ai09_external_grants'
-# Linear dependency on the current research-link schema.
-down_revision = 'logos_0025_research_links'
+# Owner-approved linear order: M05 → M06 → AI09 → M07.
+down_revision = 'logos_0027_private_sources'
 branch_labels = None
 depends_on = None
 

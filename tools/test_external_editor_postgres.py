@@ -2,7 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timedelta,timezone
 from hashlib import sha256
-import http.client, json, os, ssl, time
+import http.client, json, os, ssl, time, subprocess, tempfile
+from pathlib import Path
 from unittest import TestCase
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPSHandler, ProxyHandler, Request
@@ -27,7 +28,7 @@ class ExternalEditor(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'))
         self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
-        owners=[uuid4() for _ in range(3)];prefix='ai09-'+uuid4().hex[:12];category=None
+        owners=[uuid4() for _ in range(3)];prefix='ai09-'+uuid4().hex[:12];category=None;source=str(uuid4())
         with Session(engine) as db,db.begin():
             tokens=[]
             for uid,role in zip(owners,['admin','admin','editor']):
@@ -42,6 +43,9 @@ class ExternalEditor(TestCase):
                 conn.execute(text('DELETE FROM editor_external_grants WHERE owner_uid=ANY(:ids)'),{'ids':owners})
                 conn.execute(text('DELETE FROM publications WHERE slug LIKE :prefix'),{'prefix':prefix+'-%'})
                 if category:conn.execute(text('DELETE FROM categories WHERE id=:id'),{'id':UUID(category)})
+                conn.execute(text('DELETE FROM research_source_revisions WHERE source_id=:id'),{'id':UUID(source)})
+                conn.execute(text('DELETE FROM research_source_details WHERE source_id=:id'),{'id':UUID(source)})
+                conn.execute(text('DELETE FROM editorial_sources WHERE id=:id'),{'id':UUID(source)})
                 conn.execute(text('DELETE FROM users WHERE uid=ANY(:ids)'),{'ids':owners})
         self.addCleanup(cleanup)
         opener=build_opener(ProxyHandler({}),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
@@ -82,6 +86,13 @@ class ExternalEditor(TestCase):
         call('POST',MANAGE,422,{'mode':'publish','hours':1,'confirm':True},browser())
         read,read_packet=grant('read');write,write_packet=grant(concurrent=True);other,other_packet=grant(i=1,packet=write_packet)
         self.assertNotEqual(write['id'],other['id']);self.assertNotEqual(write['token'],other['token'])
+        # M06's separate private source ACL coexists with an active AI09 grant.
+        marker=prefix+'-private-source';research_headers={**browser(),'X-Logos-Research-Actor':str(owners[0])}
+        fields={'uid':source,'description':marker,'url':'https://example.test/private','archive_reference':marker,'work_title':'Fixture','edition':'First','kind':'game','provenance':marker,'rights':'private','access_note':marker}
+        saved_source=call('POST','/api/editor/research-sources',201,fields,research_headers);self.assertEqual(saved_source['scope'],'research_private')
+        call('GET',BASE+'/research-sources/'+source,404,headers=bearer(write['token']))
+        call('GET','/api/editor/research-sources/'+source,(401,403),headers=bearer(write['token']))
+        self.assertEqual(call('GET','/api/editor/research-sources/'+source,200,headers=research_headers),saved_source)
         repeat=call('POST',MANAGE,200,write_packet,browser());self.assertEqual(repeat['id'],write['id']);self.assertNotIn('token',repeat)
         call('POST',MANAGE,409,{**write_packet,'mode':'read'},browser())
         expired={**write_packet,'request_id':str(uuid4()),'expires_at':'2020-01-01T00:00:00.000Z'};call('POST',MANAGE,422,expired,browser())
@@ -170,11 +181,42 @@ class ExternalEditor(TestCase):
             self.assertEqual([x.action for x in audits].count('grant_issue'),1);self.assertEqual([x.action for x in audits].count('grant_issue_replay'),1);self.assertEqual([x.action for x in audits].count('draft_create'),1);self.assertEqual([x.action for x in audits].count('draft_update'),1);self.assertEqual([x.action for x in audits].count('draft_update_replay'),1)
             self.assertEqual(c.scalar(text('SELECT count(*) FROM publication_draft_revisions WHERE publication_id=:id'),{'id':UUID(uid)}),3)
             self.assertEqual(c.scalar(text('SELECT count(*) FROM publications WHERE slug=\'stable-fixture\' AND is_published')),1)
+        # Both modules must restore from one full synthetic PostgreSQL backup;
+        # the previous M06 suite additionally verifies private attachment bytes.
+        cfg=Config('alembic.ini');script=ScriptDirectory.from_config(cfg);head=script.get_current_head()
+        self.assertIn('logos_ai09_external_grants',[r.revision for r in script.iterate_revisions(head,'base')])
+        self.assertEqual(call('GET','/api/editor/research-sources/'+source,200,headers=research_headers),saved_source)
+        with engine.connect() as c:
+            self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),head)
+            grant_row=c.execute(text('SELECT token_digest,request_id,mode,revoked_at,calls FROM editor_external_grants WHERE id=:id'),{'id':UUID(write['id'])}).one()
+            source_row=c.scalar(text('SELECT snapshot FROM research_source_revisions WHERE source_id=:id AND version=1'),{'id':UUID(source)})
+            draft_rows=c.execute(text('SELECT version,title,content FROM publication_draft_revisions WHERE publication_id=:id ORDER BY version'),{'id':UUID(uid)}).all()
+        if os.environ.get('LOGOS_TEST_BACKUP_RESTORE')=='1':
+            restored='logos_ai09_'+uuid4().hex+'_test';admin=create_engine(target.set(database='postgres'),isolation_level='AUTOCOMMIT')
+            env={**os.environ,'PGPASSWORD':target.password or ''};args=['-h',target.host,'-p',str(target.port),'-U',target.username]
+            with tempfile.TemporaryDirectory(prefix='logos-ai09-recovery-') as tmp:
+                dump=str(Path(tmp)/'fixture.dump');subprocess.run(['pg_dump',*args,'-Fc','-f',dump,target.database],env=env,check=True,timeout=60)
+                with admin.connect() as c:c.exec_driver_sql('CREATE DATABASE '+restored)
+                try:
+                    subprocess.run(['pg_restore',*args,'--no-owner','--no-acl','--exit-on-error','-d',restored,dump],env=env,check=True,timeout=60)
+                    clone=create_engine(target.set(database=restored))
+                    try:
+                        with clone.connect() as c:
+                            self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),head)
+                            self.assertEqual(c.execute(text('SELECT token_digest,request_id,mode,revoked_at,calls FROM editor_external_grants WHERE id=:id'),{'id':UUID(write['id'])}).one(),grant_row)
+                            self.assertEqual(c.scalar(text('SELECT snapshot FROM research_source_revisions WHERE source_id=:id AND version=1'),{'id':UUID(source)}),source_row)
+                            self.assertEqual(c.execute(text('SELECT version,title,content FROM publication_draft_revisions WHERE publication_id=:id ORDER BY version'),{'id':UUID(uid)}).all(),draft_rows)
+                            self.assertEqual(c.scalar(text('SELECT count(*) FROM publications WHERE slug=\'stable-fixture\' AND is_published')),1)
+                    finally:clone.dispose()
+                finally:
+                    with admin.connect() as c:c.exec_driver_sql('DROP DATABASE '+restored+' WITH (FORCE)')
+                    admin.dispose()
+            print('AI09+M06 full pg_dump/pg_restore: exact grant metadata, research-source revision, draft revisions and public control verified')
         # Active grants prevent downgrade of this migration, whatever its
         # agreed final linear parent is. No schema loss while delegation exists.
-        cfg=Config('alembic.ini');script=ScriptDirectory.from_config(cfg);parent=script.get_revision('logos_ai09_external_grants').down_revision
+        parent=script.get_revision('logos_ai09_external_grants').down_revision
         with self.assertRaises(DBAPIError):command.downgrade(cfg,parent)
-        with engine.connect() as c:self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),'logos_ai09_external_grants')
+        with engine.connect() as c:self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),head)
         # Bounded attempt budget includes invalid operations; independent read grant.
         for _ in range(35):
             try:result=call('GET',BASE+'/site-info',(200,429),headers=bearer(read['token']))

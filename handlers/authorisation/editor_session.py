@@ -23,6 +23,7 @@ from components import editorial_article_import as article_import
 from components import editorial_research as research
 from components import editorial_notes as notes
 from components import editorial_research_links as research_links
+from components import editorial_methodology as methodology
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1095,7 +1096,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:
             return _error(503, "Исследования временно недоступны")
-        if operation in (research.create, notes.create):
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
@@ -1149,6 +1150,43 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.put("/researches/{uid}/links")
     async def change_research_links(request: Request, uid: str):
         return await research_response(request, "write", research_links.change, uid, body=True)
+
+    @router.get("/methodology/{kind}")
+    async def list_methodology(request: Request, kind: str):
+        return await research_response(request, "read", methodology.list_entries, kind, query=True)
+
+    @router.post("/methodology/{kind}")
+    async def create_methodology(request: Request, kind: str):
+        operation = {"direction": methodology.create_direction, "methodology": methodology.create_methodology}.get(kind)
+        if operation is None:
+            return _error(422, "Некорректный вид методологии")
+        return await research_response(request, "create", operation, body=True)
+
+    @router.get("/methodology/{kind}/{uid}")
+    async def read_methodology(request: Request, kind: str, uid: str):
+        return await research_response(request, "read", methodology.read, kind, uid)
+
+    @router.put("/methodology/{kind}/{uid}")
+    async def change_methodology(request: Request, kind: str, uid: str):
+        return await research_response(request, "write", methodology.change, kind, uid, body=True)
+
+    @router.get("/methodology/{kind}/{uid}/history")
+    async def methodology_history(request: Request, kind: str, uid: str):
+        return await research_response(request, "read", methodology.history, kind, uid, query=True)
+
+    @router.get("/methodology/{kind}/{uid}/history/{version}")
+    async def methodology_revision(request: Request, kind: str, uid: str, version: str):
+        if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
+            return _error(422, "Некорректная версия")
+        return await research_response(request, "read", methodology.revision, kind, uid, int(version))
+
+    @router.get("/researches/{uid}/methodology")
+    async def research_methodology(request: Request, uid: str):
+        return await research_response(request, "read", methodology.pins, uid)
+
+    @router.put("/researches/{uid}/methodology")
+    async def change_research_methodology(request: Request, uid: str):
+        return await research_response(request, "write", methodology.change_pins, uid, body=True)
 
     @router.get("/notes")
     async def list_notes(request: Request):

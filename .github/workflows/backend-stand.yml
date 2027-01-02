@@ -138,6 +138,7 @@ jobs:
           python -m unittest discover -s tools -p 'test_editorial_research_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_notes_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_research_links_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          python -m unittest discover -s tools -p 'test_editorial_methodology_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           # L12: actual TCP HTTPS pre-render over the same isolated PostgreSQL.
           kill "$server"
           wait "$server" || true

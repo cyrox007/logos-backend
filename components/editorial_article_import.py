@@ -120,7 +120,10 @@ class _ImportSource(HTMLParser):
 
 
 def _manifest(payload):
-    _require(isinstance(payload, dict) and set(payload) == {'uid','slug','title','category_id','content','images'})
+    fields={'uid','slug','title','category_id','content','images'}
+    _require(isinstance(payload,dict) and set(payload) in (fields,fields|{'origin','origin_preview_token'}))
+    if 'origin' in payload:
+        _require(isinstance(payload['origin_preview_token'],str) and _SHA.fullmatch(payload['origin_preview_token']))
     uid = _creation_uid(payload['uid'])
     _publication_slug(payload['slug']); _draft_title(payload['title'])
     content = _draft_content(payload['content'])
@@ -186,8 +189,27 @@ def _state(db, row):
     return result
 
 
+def origin_preview(db,owner,payload):
+    # Pure read-only preview; existing stage cleanup remains a mutation only.
+    from components import editorial_article_origins as origins
+    _require(isinstance(payload,dict) and set(payload)=={'uid','slug','title','category_id','content','images','origin'})
+    _manifest({k:v for k,v in payload.items() if k!='origin'})
+    prepared=origins.prepare(payload)
+    value=origins.plan(db,owner,prepared)
+    if value['state']=='new':
+        _required_category(db,payload['category_id'])
+    return value
+
+
+def origin_original(db,owner,uid):
+    from components import editorial_article_origins as origins
+    return origins.get_original(db,owner,uid)
+
+
 def begin(db, owner, payload):
+    from components import editorial_article_origins as origins
     uid, _, _, digest = _manifest(payload)
+    prepared=origins.prepare(payload) if 'origin' in payload else None
     _lock(db)
     _require(not _cancelled(db,owner,uid), 'import_cancelled')
     row = db.execute(text('SELECT * FROM editor_article_imports WHERE id=:id'), {'id':uid}).mappings().one_or_none()
@@ -195,6 +217,9 @@ def begin(db, owner, payload):
         _require(row['owner_uid'] == owner, 'import_not_found')
         _require(row['request_hash'] == digest, 'import_conflict')
         return _state(db,row), False
+    if prepared is not None:
+        origins.require_new(db,owner,payload,prepared)
+        origins.reserve(db,owner,prepared)
     _required_category(db, payload['category_id'])
     _cancellation_capacity(db,owner)
     _require(db.scalar(text('SELECT count(*) FROM editor_article_imports')) < _MAX_SESSIONS, 'import_conflict')
@@ -250,6 +275,10 @@ def complete(db, owner, uid):
         return _state(db,row)
     payload = row['payload']
     _, manifest, parser, _ = _manifest(payload)
+    from components import editorial_article_origins as origins
+    prepared=origins.prepare(payload) if 'origin' in payload else None
+    if prepared is not None:
+        origins.require_new(db,owner,payload,prepared)
     stored = db.execute(text('SELECT key, normalized_sha256, normalized_bytes FROM editor_article_import_images WHERE import_id=:id'), {'id':row['id']}).mappings().all()
     _require({r['key'] for r in stored} == set(manifest), 'import_incomplete')
     # Move one bounded image at a time; rollback restores all staged bytes and
@@ -267,6 +296,11 @@ def complete(db, owner, uid):
     result, created = create_initial_draft(db, uid=uid, slug=payload['slug'], title=payload['title'],
               category_id=payload['category_id'], content=parser.mapped(ids), owner_uid=owner)
     _require(created and result.version == 1 and result.published_version is None, 'import_conflict')
+    if prepared is not None:
+        # Keep raw source file hashes and exact normalized asset correspondence.
+        bound=[dict(manifest[item['key']],normalized_sha256=item['normalized_sha256'],
+                    normalized_bytes=item['normalized_bytes'],asset_id=str(ids[item['key']])) for item in sorted(stored,key=lambda i:i['key'])]
+        origins.finish(db,owner,row['id'],prepared,bound)
     db.execute(text('UPDATE editor_article_imports SET completed=true,payload=NULL WHERE id=:id'), {'id':row['id']})
     return _state(db,_row(db,row['id'],owner))
 

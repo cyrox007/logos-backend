@@ -1018,6 +1018,57 @@ class EditorHTTPContract(TestCase):
         for suffix in ("?category_id=", "?category_id=bad",
                        f"?category_id={category_id}&category_id={parent_id}"):
             call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        # File-explorer scope uses working primary category BEFORE cursor/limit.
+        # The legacy whole-list and secondary membership contract stays exact.
+        direct = {"scope": "direct", "status": "draft", "category_id": str(category_id)}
+        _, direct_first = call("GET", 200, path=materials + "?" + urlencode(direct), cookie=given_cookie)
+        direct_first = json.loads(direct_first)
+        self.assertEqual(len(direct_first["items"]), 20)
+        self.assertTrue(all(row["category_id"] == str(category_id) for row in direct_first["items"]))
+        _, direct_next = call("GET", 200, path=materials + "?" + urlencode({**direct, "before": direct_first["next_before"]}), cookie=given_cookie)
+        direct_next = json.loads(direct_next)
+        self.assertIsNone(direct_next["next_before"])
+        self.assertEqual([row["publication_id"] for row in direct_first["items"] + direct_next["items"]], sorted(map(str, other_drafts), reverse=True))
+        _, true_root = call("GET", 200, path=materials + "?scope=direct&status=draft", cookie=given_cookie)
+        root_rows = json.loads(true_root)
+        self.assertEqual([row["publication_id"] for row in root_rows["items"]], [str(publication_id)])
+        self.assertEqual(root_rows["items"][0]["category_id"], None)
+        self.assertIsNone(root_rows["next_before"])
+        _, true_pending = call("GET", 200, path=materials + "?scope=direct&status=pending", cookie=given_cookie)
+        self.assertEqual(json.loads(true_pending), {"items": [{**future, "category_id": None}], "next_before": None})
+        assigned = other_drafts[0]
+        with engine.begin() as conn:
+            # Current working primary can differ from public slug/category and secondary tags.
+            conn.execute(text("UPDATE publications SET category_id=:public,draft_category_id=:parent,editorial_metadata=CAST(:meta AS jsonb) WHERE id=:id"),
+                         {"public": category_id, "parent": parent_id, "meta": json.dumps({"additional_category_ids": [str(category_id)]}), "id": assigned})
+        _, legacy_secondary = call("GET", 200, path=materials + "?" + urlencode(scope), cookie=given_cookie)
+        legacy_secondary = json.loads(legacy_secondary)
+        _, legacy_next = call("GET", 200, path=materials + "?" + urlencode({**scope, "before": legacy_secondary["next_before"]}), cookie=given_cookie)
+        self.assertIn(str(assigned), [r["publication_id"] for r in legacy_secondary["items"] + json.loads(legacy_next)["items"]])
+        self.assertTrue(all("category_id" not in r for r in legacy_secondary["items"]))
+        _, direct_child = call("GET", 200, path=materials + "?" + urlencode(direct), cookie=given_cookie)
+        self.assertEqual(len(json.loads(direct_child)["items"]), 20)
+        self.assertNotIn(str(assigned), [r["publication_id"] for r in json.loads(direct_child)["items"]])
+        _, own_parent = call("GET", 200, path=materials + "?" + urlencode({**direct, "category_id": str(parent_id)}), cookie=given_cookie)
+        self.assertEqual([(r["publication_id"], r["category_id"]) for r in json.loads(own_parent)["items"]], [(str(assigned), str(parent_id))])
+        # An own-only author sees only their current primary category rows, never another owner's.
+        with engine.begin() as conn:
+            old_role = conn.scalar(text("SELECT editor_role FROM editor_grants WHERE user_uid=:id"), {"id": uid})
+            conn.execute(text("UPDATE editor_grants SET editor_role='author' WHERE user_uid=:id"), {"id": uid})
+            conn.execute(text("UPDATE publications SET owner_uid=:owner WHERE id=:id"), {"owner": uid, "id": assigned})
+        try:
+            _, owner_parent = call("GET", 200, path=materials + "?" + urlencode({**direct, "category_id": str(parent_id)}), cookie=given_cookie)
+            self.assertEqual([r["publication_id"] for r in json.loads(owner_parent)["items"]], [str(assigned)])
+            _, owner_root = call("GET", 200, path=materials + "?scope=direct&status=draft", cookie=given_cookie)
+            self.assertEqual(json.loads(owner_root), {"items": [], "next_before": None})
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("UPDATE editor_grants SET editor_role=:role WHERE user_uid=:id"), {"role": old_role, "id": uid})
+                conn.execute(text("UPDATE publications SET owner_uid=NULL,draft_category_id=:category,editorial_metadata=NULL WHERE id=:id"), {"category": category_id, "id": assigned})
+        for suffix in ("?scope=", "?scope=descendants", "?scope=direct&scope=direct", exact_query + "&scope=direct"):
+            call("GET", 422, path=materials + suffix, cookie=given_cookie)
+        call("GET", 401, path=materials + "?scope=direct")
+        call("GET", 403, path=materials + "?scope=direct", cookie=given_cookie, source="https://elsewhere.test")
         _, history_page = call("GET", 200, path=history, cookie=given_cookie)
         page = json.loads(history_page)
         self.assertEqual(page["publication_id"], str(publication_id))

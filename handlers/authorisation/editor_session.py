@@ -320,13 +320,13 @@ def _manage_category(token, raw_id=None, payload=None, *, remove=False):
         return result
 
 
-def _list_drafts(token, before, status=None, category=None, publication_id=None):
+def _list_drafts(token, before, status=None, category=None, publication_id=None, direct_scope=False):
     with Database.connect_database(editor=True) as db, db.begin():
         context = require_editor_permission(db, token, "read", publication_id)
         owner = context.uid if context.own_only else None
         result = (list_editor_drafts(db, before=before, owner_uid=owner) if status is None
                   else list_editor_materials(db, before=before, status=status, category_id=category,
-                                             publication_id=publication_id, owner_uid=owner))
+                                             publication_id=publication_id, owner_uid=owner, direct_scope=direct_scope))
         resolve_editor(db, token)
         return result
 
@@ -599,9 +599,12 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(401, "Сессия редактора недействительна")
         query = request.query_params.multi_items()
         params = dict(query)
-        if len(params) != len(query) or params.keys() - {"before", "status", "category_id", "publication_id"}:
+        if len(params) != len(query) or params.keys() - {"before", "status", "category_id", "publication_id", "scope"}:
             return _error(422, "Неизвестный или повторяющийся параметр списка материалов")
         try:
+            scope = params.get("scope")
+            if scope is not None and scope != "direct":
+                raise ValueError("Invalid material scope")
             publication = params.get("publication_id")
             parsed_publication = None
             if publication is not None:
@@ -617,7 +620,7 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
                 parsed_category = None
             result = await run_in_threadpool(
                 _list_drafts, token, params.get("before"), params.get("status", "all"),
-                parsed_category, parsed_publication,
+                parsed_category, parsed_publication, scope == "direct",
             )
         except EditorPermissionDenied:
             return _error(403, "Недостаточно редакционных полномочий")

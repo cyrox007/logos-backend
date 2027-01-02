@@ -23,6 +23,9 @@ from components import editorial_article_import as article_import
 from components import editorial_research as research
 from components import editorial_notes as notes
 from components import editorial_research_links as research_links
+from components import editorial_methodology as methodology
+from components import editorial_sources_private as evidence
+from components import editorial_research_claims as claims
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -382,7 +385,7 @@ def _history(token, publication_id, *, before=None, version=None):
         return result
 
 
-def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None):
+def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=False, static_url=None, external_enabled=False):
     editor_path = validate_editor_entry(editor_path)
     parts = _origin_parts(origin)
     if parts is None:
@@ -402,6 +405,10 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             same_origin_read and not supplied
             and request.headers.getlist("sec-fetch-site") == ["same-origin"]
         )
+
+    if external_enabled:
+        from handlers.authorisation.external_editor import attach_management_routes
+        attach_management_routes(router, allowed, _COOKIE)
 
     async def login_response(request, fields, limit):
         if not allowed(request):
@@ -1072,6 +1079,23 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             params = dict(request.query_params)
             if len(params) != len(request.query_params.multi_items()) or (params and not query):
                 raise ValueError()
+            if body == "file":
+                mime=request.headers.get("content-type","").strip().lower()
+                names=request.headers.getlist("x-logos-filename")
+                if mime not in {"image/png","image/jpeg","image/webp","application/pdf"} or len(names)!=1:
+                    return _error(422, "Проверьте имя и формат вложения")
+                await run_in_threadpool(_research_operation,token,actor,permission,lambda db,owner: evidence._parent(db,owner,args[0],args[1],write=True))
+                try:
+                    upload_slots.acquire_nowait()
+                except WouldBlock:
+                    return _error(429, "Загрузка занята. Попробуйте позже", **{"Retry-After":"2"})
+                try:
+                    raw,error=await _read_body(request,MAX_IMAGE_BYTES,timeout=15)
+                    if error is not None:return error
+                    result=await run_in_threadpool(_research_operation,token,actor,permission,operation,*args,raw,mime,names[0])
+                finally:
+                    upload_slots.release()
+                return JSONResponse(result,headers=_PRIVATE_HEADERS)
             if body:
                 await run_in_threadpool(_research_operation, token, actor, permission, lambda db, owner: None)
                 payload, error = await _read_json(request, 300 * 1024)
@@ -1089,13 +1113,19 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(404, "Исследование не найдено")
         except research.ResearchActorMismatch:
             return JSONResponse({"detail": "Редакторская сессия изменилась", "code": "research_actor_mismatch"}, status_code=409, headers=_PRIVATE_HEADERS)
+        except MediaLibraryFull:
+            return _error(409, "Лимит приватных вложений исчерпан")
         except research.ResearchConflict:
             return _error(409, "Сессия или версия изменилась. Проверьте текущие данные.")
         except (ValueError, TypeError, RecursionError):
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:
             return _error(503, "Исследования временно недоступны")
-        if operation in (research.create, notes.create):
+        if operation is evidence.download:
+            from urllib.parse import quote
+            name,data=result
+            return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
@@ -1149,6 +1179,118 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.put("/researches/{uid}/links")
     async def change_research_links(request: Request, uid: str):
         return await research_response(request, "write", research_links.change, uid, body=True)
+
+    @router.get("/methodology/{kind}")
+    async def list_methodology(request: Request, kind: str):
+        return await research_response(request, "read", methodology.list_entries, kind, query=True)
+
+    @router.post("/methodology/{kind}")
+    async def create_methodology(request: Request, kind: str):
+        operation = {"direction": methodology.create_direction, "methodology": methodology.create_methodology}.get(kind)
+        if operation is None:
+            return _error(422, "Некорректный вид методологии")
+        return await research_response(request, "create", operation, body=True)
+
+    @router.get("/methodology/{kind}/{uid}")
+    async def read_methodology(request: Request, kind: str, uid: str):
+        return await research_response(request, "read", methodology.read, kind, uid)
+
+    @router.put("/methodology/{kind}/{uid}")
+    async def change_methodology(request: Request, kind: str, uid: str):
+        return await research_response(request, "write", methodology.change, kind, uid, body=True)
+
+    @router.get("/methodology/{kind}/{uid}/history")
+    async def methodology_history(request: Request, kind: str, uid: str):
+        return await research_response(request, "read", methodology.history, kind, uid, query=True)
+
+    @router.get("/methodology/{kind}/{uid}/history/{version}")
+    async def methodology_revision(request: Request, kind: str, uid: str, version: str):
+        if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
+            return _error(422, "Некорректная версия")
+        return await research_response(request, "read", methodology.revision, kind, uid, int(version))
+
+    @router.get("/researches/{uid}/methodology")
+    async def research_methodology(request: Request, uid: str):
+        return await research_response(request, "read", methodology.pins, uid)
+
+    @router.put("/researches/{uid}/methodology")
+    async def change_research_methodology(request: Request, uid: str):
+        return await research_response(request, "write", methodology.change_pins, uid, body=True)
+
+    @router.get("/researches/{uid}/claims")
+    async def research_claims(request: Request,uid:str):
+        return await research_response(request,"read",claims.list_claims,uid,query=True)
+
+    @router.post("/researches/{uid}/claims")
+    async def create_research_claim(request: Request,uid:str):
+        return await research_response(request,"write",claims.create,uid,body=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}")
+    async def read_research_claim(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"read",claims.read,uid,claim_id)
+
+    @router.put("/researches/{uid}/claims/{claim_id}")
+    async def change_research_claim(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"write",claims.change,uid,claim_id,body=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}/history")
+    async def research_claim_history(request: Request,uid:str,claim_id:str):
+        return await research_response(request,"read",claims.history,uid,claim_id,query=True)
+
+    @router.get("/researches/{uid}/claims/{claim_id}/history/{version}")
+    async def research_claim_revision(request: Request,uid:str,claim_id:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",claims.revision,uid,claim_id,int(version))
+
+    @router.get("/research-sources")
+    async def research_sources(request: Request):
+        return await research_response(request,"read",evidence.list_sources,query=True)
+
+    @router.post("/research-sources")
+    async def create_research_source(request: Request):
+        return await research_response(request,"create",evidence.create_source,body=True)
+
+    @router.get("/research-sources/{uid}")
+    async def read_research_source(request: Request,uid:str):
+        return await research_response(request,"read",evidence.read_source,uid)
+
+    @router.put("/research-sources/{uid}")
+    async def change_research_source(request: Request,uid:str):
+        return await research_response(request,"write",evidence.change_source,uid,body=True)
+
+    @router.get("/research-sources/{uid}/history/{version}")
+    async def research_source_revision(request: Request,uid:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",evidence.source_revision,uid,int(version))
+
+    @router.get("/researches/{uid}/sources")
+    async def research_source_uses(request: Request,uid:str):
+        return await research_response(request,"read",evidence.list_uses,uid,query=True)
+
+    @router.post("/researches/{uid}/sources")
+    async def create_research_source_use(request: Request,uid:str):
+        return await research_response(request,"write",evidence.create_use,uid,body=True)
+
+    @router.put("/researches/{uid}/sources/{use_id}")
+    async def change_research_source_use(request: Request,uid:str,use_id:str):
+        return await research_response(request,"write",evidence.change_use,uid,use_id,body=True)
+
+    @router.get("/researches/{uid}/sources/{use_id}/history/{version}")
+    async def research_source_use_revision(request: Request,uid:str,use_id:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",evidence.use_revision,uid,use_id,int(version))
+
+    @router.get("/research-media/{kind}/{uid}")
+    async def research_media(request: Request,kind:str,uid:str):
+        return await research_response(request,"read",evidence.list_attachments,kind,uid)
+
+    @router.put("/research-media/{kind}/{uid}/{asset_id}")
+    async def upload_research_media(request: Request,kind:str,uid:str,asset_id:str):
+        return await research_response(request,"write",evidence.upload,kind,uid,asset_id,body="file")
+
+    @router.get("/research-media/{kind}/{uid}/{asset_id}")
+    async def download_research_media(request: Request,kind:str,uid:str,asset_id:str):
+        return await research_response(request,"read",evidence.download,kind,uid,asset_id)
 
     @router.get("/notes")
     async def list_notes(request: Request):
@@ -1256,6 +1398,79 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if query and query != [("view", "preview")]:
             return _error(422, "Для просмотра допустим только параметр view=preview")
         return await draft_response(request, publication_id, preview=bool(query))
+
+    # M09: existing draft permission, exact expected actor and private note ownership.
+    from components import editorial_note_transfer as note_transfer
+
+    def _note_transfer_operation(token, expected_actor, publication_id, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            uid = _publication_id(publication_id)
+            context = require_editor_permission(db, token, "write", uid)
+            if context.uid != expected_actor:
+                raise research.ResearchActorMismatch()
+            result = (note_transfer.transfer(db, context.uid, uid, *args)
+                      if operation == "transfer" else note_transfer.preview(db, context.uid, *args))
+            after = require_editor_permission(db, token, "write", uid)
+            if after.uid != expected_actor or resolve_editor(db, token) != expected_actor:
+                raise EditorAccessDenied()
+            return result
+
+    async def _note_transfer_response(request, publication_id, operation):
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Перенос доступен только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        actors = request.headers.getlist("x-logos-research-actor")
+        try:
+            if len(actors) != 1 or request.headers.get("content-encoding"):
+                raise ValueError()
+            actor = research._uid(actors[0])
+            if operation == "transfer":
+                if request.query_params:
+                    raise ValueError()
+                # Body is bounded; actor and draft ACL are checked before any DB mutation.
+                with_payload, error = await _read_json(request, 16384)
+                if error is not None:
+                    return error
+                args = (with_payload,)
+            else:
+                params = dict(request.query_params)
+                if len(request.query_params.multi_items()) != 2 or set(params) != {"note_id", "version"}:
+                    raise ValueError()
+                v = params["version"]
+                if not v.isascii() or not v.isdecimal() or len(v)>9 or int(v)<1:
+                    raise ValueError()
+                args = (params["note_id"], int(v))
+            result = await run_in_threadpool(_note_transfer_operation, token, actor, publication_id, operation, *args)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except (DraftNotFound, research.ResearchNotFound):
+            return _error(404, "Черновик или версия заметки недоступны")
+        except research.ResearchActorMismatch:
+            return JSONResponse({"code":"research_actor_mismatch"},status_code=409,headers=_PRIVATE_HEADERS)
+        except DraftConflict as exc:
+            return JSONResponse({"code":"draft_version_conflict","current_version":exc.current_version},status_code=409,headers=_PRIVATE_HEADERS)
+        except note_transfer.NoteTransferStateConflict as exc:
+            return JSONResponse({"code":"draft_state_conflict","current_version":exc.current_version,
+                                 "current_state_version":exc.current_state_version,"status":exc.status},status_code=409,headers=_PRIVATE_HEADERS)
+        except research.ResearchConflict:
+            return _error(409, "Не подтверждён перенос: проверьте состояние черновика")
+        except (ValueError,TypeError,RecursionError):
+            return _error(422, "Проверьте редакцию заметки, выделение и сохранённый HTML")
+        except SQLAlchemyError:
+            return _error(503, "Перенос временно недоступен")
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/note-transfer/source")
+    async def note_transfer_source(request: Request, publication_id: str):
+        return await _note_transfer_response(request,publication_id,"preview")
+
+    @router.post("/drafts/{publication_id}/note-transfer")
+    async def transfer_note(request: Request, publication_id: str):
+        return await _note_transfer_response(request,publication_id,"transfer")
 
     async def history_response(request, publication_id, version=None):
         if not allowed(request, same_origin_read=True):

@@ -74,6 +74,18 @@ class ParallelLaneReadingContract(TestCase):
         self.assertEqual(rendered.count('↓'), 2)
         self.assertEqual(_ImportSource(three).mapped({}), three)
 
+    def test_full_scale_synthetic_parallel_cells_and_literal_arrows(self):
+        from tools.parallel_lane_fixture import full_scale_parallel
+        from components.editorial_article_import import _ImportSource
+        raw = full_scale_parallel()
+        expected = full_scale_parallel(role=True)
+        self.assertEqual(raw.count('↓'), 21)
+        self.assertEqual(raw.count('<strong>Узел '), 35)
+        self.assertEqual(raw.count('<strong>Общий контроль '), 1)
+        self.assertEqual(render_reading_html(raw), expected)
+        self.assertEqual(render_draft_html(None, raw), expected)
+        self.assertEqual(_ImportSource(raw).mapped({}), raw)
+
     def test_invalid_structure_falls_back_and_strict_import_rejects(self):
         from components.editorial_article_import import _ImportSource, ImportError
         malformed = [

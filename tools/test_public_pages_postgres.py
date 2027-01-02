@@ -12,6 +12,7 @@ from xml.etree import ElementTree as ET
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from tools.parallel_lane_fixture import full_scale_parallel
 
 _DSN=os.getenv('LOGOS_EDITOR_TEST_DSN')
 _ORIGIN=os.getenv('LOGOS_EDITOR_TEST_HTTPS')
@@ -309,7 +310,7 @@ class PublicPagesHTTPContract(TestCase):
             conn.execute(text("INSERT INTO categories(id,slug,title,is_visible) VALUES(:id,:slug,'Скрытая рубрика',false)"),{'id':hidden,'slug':hide})
             conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),{'slug':old,'id':cat})
             for i,slug,category_id,name,content,is_public,publish_expression,meta in [
-                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script><p><a data-logos-citation="true" href="https://example.test/first?x=1&amp;y=2" onclick="BAD_EVENT">Один источник</a><a href="https://example.test/second" data-logos-citation="true">Другой источник</a><a href="https://example.test/unmarked">Неразмеченная ссылка</a><a data-logos-citation="true" href="javascript:BAD_JS">Ссылка без перехода</a></p>'+parallel,True,'now()-interval \'1 day\'',metadata),
+                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script><p><a data-logos-citation="true" href="https://example.test/first?x=1&amp;y=2" onclick="BAD_EVENT">Один источник</a><a href="https://example.test/second" data-logos-citation="true">Другой источник</a><a href="https://example.test/unmarked">Неразмеченная ссылка</a><a data-logos-citation="true" href="javascript:BAD_JS">Ссылка без перехода</a></p>'+parallel+full_scale_parallel(),True,'now()-interval \'1 day\'',metadata),
                 (1,pending,cat,'БУДУЩИЙ МАТЕРИАЛ','<p>FUTURE_SECRET</p>',True,'now()+interval \'1 day\'',hidden_meta),
                 (2,draft,cat,'ЗАКРЫТЫЙ МАТЕРИАЛ','<p>DRAFT_SECRET</p>',False,'null',hidden_meta),
                 (3,detached,hidden,'Материал скрытой рубрики','<p>Публичный текст</p>',True,'now()-interval \'1 day\'',None),
@@ -353,6 +354,7 @@ class PublicPagesHTTPContract(TestCase):
 
         expected_parallel=parallel.replace('data-logos-block="flow-lanes"','data-logos-block="flow-lanes" role="list"').replace('data-logos-block="flow-lane"','data-logos-block="flow-lane" role="list"')
         self.assertIn(expected_parallel,document);self.assertIn(expected_parallel,reading)
+        self.assertIn(full_scale_parallel(role=True),document);self.assertIn(full_scale_parallel(role=True),reading)
         self.assertIn('logos-section-section-one',document)
         self.assertIn('Проверенный источник',document)
         ld=json.loads(''.join(head.data))

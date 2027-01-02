@@ -31,8 +31,10 @@ def create_app() -> FastAPI:
 
     frontend_dist = os.environ.get('LOGOS_FRONTEND_DIST', '').strip()
     main_router.install(app, frontend_hosted=bool(frontend_dist))
-    auth_router.install(app)
     editor_enabled = os.environ.get('LOGOS_FRONTEND_EDITOR') == '1' and bool(config.EDITOR_ORIGIN)
+    if config.EXTERNAL_EDITOR_API_ENABLED and not editor_enabled:
+        raise ValueError('External editor API requires dedicated editor host')
+    auth_router.install(app, external_enabled=config.EXTERNAL_EDITOR_API_ENABLED)
     if config.EDITOR_DYNAMIC_PATH:
         from components.editor_entry_settings import current_entry, EntryUnavailable
         from database import Database

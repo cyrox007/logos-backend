@@ -129,22 +129,34 @@ def get_public_categories(request: Request) -> Response:
     return _public_json(request, {"site": SITE, "items": items})
 
 
+def _category_match(db, categories, slug):
+    """Resolve canonical slugs or aliases only within the visible taxonomy."""
+    found = next((row for row in categories if row["slug"] == slug), None)
+    if found is not None:
+        return found
+    alias = db.scalar(select(ALIASES.c.category_id).where(ALIASES.c.slug == slug))
+    return next((row for row in categories if str(row["id"]) == str(alias)), None) if alias else None
+
+
 def get_public_category(request: Request, slug: str) -> Response:
     if not slug or len(slug) > 255:
         return _public_json(request, {"detail": "Category not found"}, 404)
     try:
         with _public_db() as db:
-            row = db.execute(select(CATEGORY).where(CATEGORY.c.is_visible.is_(True),
-                (CATEGORY.c.slug == slug) | CATEGORY.c.id.in_(
-                    select(ALIASES.c.category_id).where(ALIASES.c.slug == slug)))).mappings().one_or_none()
-            cover = _category_covers(db, [row["id"]]).get(row["id"]) if row else None
+            rows = public_category_rows(db)
+            if rows is None:
+                return _public_json(request, {"detail": "Category unavailable"}, 503)
+            row = _category_match(db, rows, slug)
+            if row is None:
+                return _public_json(request, {"detail": "Category not found"}, 404)
+            children = [child for child in rows if child["parent_id"] == row["id"]]
+            covers = _category_covers(db, [row["id"], *(child["id"] for child in children)])
     except SQLAlchemyError:
         return _public_json(request, {"detail": "Category unavailable"}, 503)
-    if row is None:
-        return _public_json(request, {"detail": "Category not found"}, 404)
     return _public_json(request, {"site": SITE, "item": {
-        **_category_payload(row, cover), "seo_title": row["seo_title"], "seo_description": row["seo_description"],
-    }})
+        **_category_payload(row, covers.get(row["id"])),
+        "seo_title": row["seo_title"], "seo_description": row["seo_description"],
+    }, "children": [_category_payload(child, covers.get(child["id"])) for child in children]})
 
 
 def _published_filter():
@@ -253,11 +265,6 @@ def get_public_publications(request: Request) -> Response:
         return _public_json(request, {"detail": "Invalid catalog parameters"}, 400)
 
     conditions = [*_published_filter(), *search]
-    if category:
-        conditions.append(select(CATEGORY.c.id).where(CATEGORY.c.is_visible.is_(True),
-            (CATEGORY.c.slug == category) | CATEGORY.c.id.in_(select(ALIASES.c.category_id).where(ALIASES.c.slug == category)),
-            or_(PUBLICATION.c.category_id == CATEGORY.c.id,
-                func.jsonb_exists(PUBLICATION.c.editorial_metadata.op('->')('additional_category_ids'),cast(CATEGORY.c.id,Text)))).exists())
     if origin:
         conditions.append(PUBLICATION.c.editorial_metadata.contains({"classification":{"origin":origin}}))
     if author:
@@ -269,6 +276,12 @@ def get_public_publications(request: Request) -> Response:
             categories = _load_categories(db)
             if categories is None:
                 return _public_json(request, {"detail": "Catalog unavailable"}, 503)
+            if category:
+                selected = _category_match(db, categories, category)
+                ids = [UUID(selected["id"])] if selected else []
+                conditions.append(select(CATEGORY.c.id).where(CATEGORY.c.id.in_(ids),
+                    or_(PUBLICATION.c.category_id == CATEGORY.c.id,
+                        func.jsonb_exists(PUBLICATION.c.editorial_metadata.op('->')('additional_category_ids'), cast(CATEGORY.c.id, Text)))).exists())
             total = db.scalar(select(func.count()).select_from(PUBLICATION).where(*conditions))
             items = _publication_cards(db, categories, conditions, limit, offset, query=query)
     except (SQLAlchemyError, RegistryConflict):
@@ -288,14 +301,14 @@ def get_public_publication(request: Request, slug: str) -> Response:
                              ).mappings().one_or_none()
             if row is None:
                 return _public_json(request, {"detail": "Publication not found"}, 404)
-            category = None
-            if row["category_id"] is not None:
-                category = db.execute(select(CATEGORY).where(CATEGORY.c.id == row["category_id"], CATEGORY.c.is_visible.is_(True))
-                                      ).mappings().one_or_none()
-            visible_categories=_load_categories(db)
+            visible_categories = _load_categories(db)
             if visible_categories is None:
                 return _public_json(request, {"detail":"Catalog unavailable"}, 503)
-            item = _publication_card(row, _category_payload(category) if category else None, _article_covers(db,[row]).get(row["id"]), {cat['id']:cat for cat in visible_categories})
+            by_id = {cat["id"]: cat for cat in visible_categories}
+            category = by_id.get(str(row["category_id"]))
+            # Preserve the detail contract: its primary rubric has no cover.
+            primary = {key: value for key, value in category.items() if key != "cover_image"} if category else None
+            item = _publication_card(row, primary, _article_covers(db,[row]).get(row["id"]), by_id)
             item["collections"]=publication_collections(db,row["id"])
             metadata = row["editorial_metadata"]
             if metadata and "relationships" in metadata:
@@ -421,6 +434,11 @@ def get_public_category_cover(request: Request, category_id: UUID, image_id: UUI
     c = CATEGORY_COVER.c
     try:
         with _public_db() as db:
+            rows = public_category_rows(db)
+            if rows is None:
+                return _public_json(request, {"detail": "Image unavailable"}, 503)
+            if not any(row["id"] == category_id for row in rows):
+                return _public_json(request, {"detail": "Image not found"}, 404)
             row = db.execute(select(c.mime_type,c.size_bytes,c.image_bytes if request.method=="GET" else c.id)
                 .select_from(CATEGORY_COVER.join(CATEGORY,c.category_id==CATEGORY.c.id))
                 .where(CATEGORY.c.is_visible.is_(True),c.category_id==category_id,c.id==image_id)).one_or_none()

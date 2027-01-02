@@ -103,6 +103,43 @@ def _categories(items):
     return '<ul>' + ''.join('<li>'+_link(category_path(item['slug']),item['title'])+'</li>' for item in items) + '</ul>'
 
 
+def _child_rubrics(items):
+    if not items:
+        return ''
+    cards = ''.join(
+        '<li><a class="rubric-folder" href="' + escape(category_path(item['slug']), quote=True) +
+        '"><span class="rubric-folder__mark" aria-hidden="true"></span><span class="rubric-folder__title">' +
+        escape(item['title']) + '</span><span class="rubric-folder__arrow" aria-hidden="true">→</span></a></li>'
+        for item in items)
+    return '<section class="rubric-children" aria-labelledby="rubric-children-title"><h2 id="rubric-children-title">Подрубрики</h2><ul class="rubric-children__list">'+cards+'</ul></section>'
+
+
+def _material_filters(root, query, start, end, origin):
+    """Native GET controls usable without Vue; all values are escaped."""
+    action = escape(root, quote=True)
+    def field(name, value, kind='hidden', bound=None):
+        limit = (' '+bound[0]+'="'+escape(bound[1], quote=True)+'"') if bound and bound[1] else ''
+        return '<input type="'+kind+'" name="'+name+'" value="'+escape(value, quote=True)+'"'+limit+'>'
+    def hidden(name, value):
+        return field(name, value) if value else ''
+    remaining = {key:value for key,value in {'q':query, 'origin':origin}.items() if value}
+    reset = root + ('?' + urlencode(remaining) if remaining else '')
+    date_form = (
+        '<details class="publication-period"' + (' open' if start or end else '') +
+        '><summary>Период</summary><form method="get" action="'+action+'" class="publication-period__fields">' +
+        hidden('q', query) + hidden('origin', origin) +
+        '<label>С '+field('from', start, 'date', ('max', end))+'</label><label>По '+field('to', end, 'date', ('min', start))+'</label>' +
+        '<button type="submit" class="button button--outline">Применить даты</button>' +
+        ('<a class="text-link" href="'+escape(reset, quote=True)+'">Сбросить даты</a>' if start or end else '') +
+        '</form></details>')
+    search_form = ('<form method="get" action="'+action+'" class="publication-filter-search">' +
+        hidden('from', start) + hidden('to', end) + hidden('origin', origin) +
+        '<div class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="q" value="'+
+        escape(query, quote=True)+'" placeholder="Поиск по материалам..." aria-label="Поиск по материалам"></div>' +
+        '<button type="submit" class="button button--outline">Найти</button></form>')
+    return '<div class="publication-list__filters">'+search_form+date_form+'</div>'
+
+
 def _edition(article):
     return article.get('edition_published_at')
 
@@ -407,11 +444,13 @@ class PublicPageHost:
 
     def collection(self, request, slug=None, *, legacy=False):
         item=None
+        children=[]
         if slug is not None:
             status,payload=_call(api.get_public_category,slug)
             if status!=200:
                 return self.error(request,404 if status==404 else 503)
             item=payload['item']
+            children=payload.get('children', [])
         root=category_path(item['slug']) if item else '/materials'
         if legacy or (item and item['slug']!=slug) or request.url.path.endswith('/'):
             return self.redirect(root,request,preserve=True)
@@ -446,7 +485,13 @@ class PublicPageHost:
         visible_description=(item or {}).get('description')
         paragraph=('<p class="category-description">'+escape(visible_description)+'</p>'
                    if visible_description else '<p>'+escape(description)+'</p>')
-        body='<h1>'+escape(heading)+'</h1>'+paragraph+_cards(payload['items'])
+        body='<h1>'+escape(heading)+'</h1>'+paragraph+_child_rubrics(children)
+        active_filters=bool(query or start or end or origin)
+        if total or active_filters:
+            body += '<h2>'+('Материалы рубрики' if item else 'Все материалы')+'</h2>'
+            body += _material_filters(root,query,start,end,origin)
+        if total or active_filters or not children:
+            body += '<p>Материалы не найдены.</p>' if active_filters and not payload['items'] else _cards(payload['items'])
         pages=[]
         def page_path(number):
             fields={key:value for key,value in {'q':query,'from':start,'to':end,'origin':origin,'page':number if number>1 else ''}.items() if value}

@@ -7,6 +7,7 @@ from unittest import TestCase
 from uuid import uuid4
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine,text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
@@ -17,7 +18,12 @@ class Claims(TestCase):
     def test_exact_origin_evidence_and_private_workflow(self):
         target=make_url(os.environ['LOGOS_EDITOR_TEST_DSN']);origin=os.environ['LOGOS_EDITOR_TEST_HTTPS']
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'));self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
-        engine=create_engine(target);self.addCleanup(engine.dispose);owners=[uuid4(),uuid4(),uuid4()];tokens=[];source=uuid4();marker='private-claim-'+uuid4().hex
+        engine=create_engine(target);self.addCleanup(engine.dispose)
+        scripts=ScriptDirectory.from_config(Config('alembic.ini'))
+        self.assertEqual(scripts.get_revision('logos_0028_research_claims').down_revision,'logos_0027_private_sources')
+        with engine.connect() as c:self.assertEqual(c.scalars(text('SELECT version_num FROM alembic_version')).all(),[scripts.get_current_head()])
+        self.assertIn('logos_0028_research_claims',[r.revision for r in scripts.walk_revisions()])
+        owners=[uuid4(),uuid4(),uuid4()];tokens=[];source=uuid4();marker='private-claim-'+uuid4().hex
         with Session(engine) as db,db.begin():
             for uid,role in zip(owners,['author','admin','corrector']):
                 db.execute(text("""INSERT INTO users(uid,phone,email,password,firstname,surname,patronymic,monc,holy_orders,role,user_image,status,register_date,is_deleted) VALUES(:id,:phone,:email,'fixture-only','Тест','','',false,false,999,'fixture','offline',now(),false)"""),{'id':uid,'phone':str(uid),'email':f'{uid}@example.test'})

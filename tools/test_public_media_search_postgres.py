@@ -183,7 +183,9 @@ class PublicMediaSearch(TestCase):
         draft = editor("POST", "/drafts", 201, {"slug":slug,"title":"SEO тест","category_id":cat["id"]})
         article_id = draft["publication_id"]; draft_path = "/drafts/" + article_id
         saved = editor("PUT", draft_path, 200,
-            {"expected_version":0,"title":"SEO тест","content":"<p>Публичный синтетический текст.</p>",
+            {"expected_version":0,"title":"SEO тест","content":('<p>Публичный синтетический текст.</p><figure><img data-logos-editor-image="' + asset +
+                '" alt="Иллюстрация &amp; текст"><figcaption>Подпись <a href="/catalog/materials/demo">Источник</a></figcaption></figure>'
+                '<p><a href="/catalog/materials/demo"><img data-logos-editor-image="' + asset + '" alt="Ссылка"></a></p>'),
              "cover_asset_id":asset})
         foreign = editor("POST", "/drafts", 201, {"slug":slug+"-draft","title":"Закрытый SEO тест"})
         foreign_id = foreign["publication_id"]
@@ -198,6 +200,17 @@ class PublicMediaSearch(TestCase):
         image_id = cover.rsplit("/", 1)[-1]
         article = f"/catalog/{cat_slug}/{slug}"
         page, h = self.call("GET", article, 200)
+        from handlers.main.public_pages import _reading_image_links
+        reading = item["content"]
+        self.assertNotIn("article-image-zoom", reading)  # API remains the sanitized source.
+        illustration = re.search(r'<img src="([^"]+)" alt="Иллюстрация &amp; текст"', reading).group(1)
+        self.assertIn(('<a class="article-image-zoom" href="' + illustration +
+                       '" aria-label="Открыть изображение: Иллюстрация &amp; текст"><img').encode(), page)
+        self.assertIn(('<a href="/catalog/materials/demo"><img src="' + illustration +
+                       '" alt="Ссылка" loading="lazy"></a>').encode(), page)
+        self.assertIn(b'<figcaption>', page)
+        self.assertIn(_reading_image_links(reading).encode(), page)
+        self.assertEqual(self.call("GET", illustration, 200)[0], img_bytes)
         head = HeadData(page.decode())
         self.assertEqual(head.canonical, [self.origin+article])
         self.assertEqual(head.meta["og:image"], self.origin+cover)

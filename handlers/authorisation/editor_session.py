@@ -24,6 +24,7 @@ from components import editorial_research as research
 from components import editorial_notes as notes
 from components import editorial_research_links as research_links
 from components import editorial_methodology as methodology
+from components import editorial_sources_private as evidence
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1073,6 +1074,23 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             params = dict(request.query_params)
             if len(params) != len(request.query_params.multi_items()) or (params and not query):
                 raise ValueError()
+            if body == "file":
+                mime=request.headers.get("content-type","").strip().lower()
+                names=request.headers.getlist("x-logos-filename")
+                if mime not in {"image/png","image/jpeg","image/webp","application/pdf"} or len(names)!=1:
+                    return _error(422, "Проверьте имя и формат вложения")
+                await run_in_threadpool(_research_operation,token,actor,permission,lambda db,owner: evidence._parent(db,owner,args[0],args[1],write=True))
+                try:
+                    upload_slots.acquire_nowait()
+                except WouldBlock:
+                    return _error(429, "Загрузка занята. Попробуйте позже", **{"Retry-After":"2"})
+                try:
+                    raw,error=await _read_body(request,MAX_IMAGE_BYTES,timeout=15)
+                    if error is not None:return error
+                    result=await run_in_threadpool(_research_operation,token,actor,permission,operation,*args,raw,mime,names[0])
+                finally:
+                    upload_slots.release()
+                return JSONResponse(result,headers=_PRIVATE_HEADERS)
             if body:
                 await run_in_threadpool(_research_operation, token, actor, permission, lambda db, owner: None)
                 payload, error = await _read_json(request, 300 * 1024)
@@ -1090,13 +1108,19 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(404, "Исследование не найдено")
         except research.ResearchActorMismatch:
             return JSONResponse({"detail": "Редакторская сессия изменилась", "code": "research_actor_mismatch"}, status_code=409, headers=_PRIVATE_HEADERS)
+        except MediaLibraryFull:
+            return _error(409, "Лимит приватных вложений исчерпан")
         except research.ResearchConflict:
             return _error(409, "Сессия или версия изменилась. Проверьте текущие данные.")
         except (ValueError, TypeError, RecursionError):
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:
             return _error(503, "Исследования временно недоступны")
-        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology):
+        if operation is evidence.download:
+            from urllib.parse import quote
+            name,data=result
+            return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
@@ -1187,6 +1211,56 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
     @router.put("/researches/{uid}/methodology")
     async def change_research_methodology(request: Request, uid: str):
         return await research_response(request, "write", methodology.change_pins, uid, body=True)
+
+    @router.get("/research-sources")
+    async def research_sources(request: Request):
+        return await research_response(request,"read",evidence.list_sources,query=True)
+
+    @router.post("/research-sources")
+    async def create_research_source(request: Request):
+        return await research_response(request,"create",evidence.create_source,body=True)
+
+    @router.get("/research-sources/{uid}")
+    async def read_research_source(request: Request,uid:str):
+        return await research_response(request,"read",evidence.read_source,uid)
+
+    @router.put("/research-sources/{uid}")
+    async def change_research_source(request: Request,uid:str):
+        return await research_response(request,"write",evidence.change_source,uid,body=True)
+
+    @router.get("/research-sources/{uid}/history/{version}")
+    async def research_source_revision(request: Request,uid:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",evidence.source_revision,uid,int(version))
+
+    @router.get("/researches/{uid}/sources")
+    async def research_source_uses(request: Request,uid:str):
+        return await research_response(request,"read",evidence.list_uses,uid,query=True)
+
+    @router.post("/researches/{uid}/sources")
+    async def create_research_source_use(request: Request,uid:str):
+        return await research_response(request,"write",evidence.create_use,uid,body=True)
+
+    @router.put("/researches/{uid}/sources/{use_id}")
+    async def change_research_source_use(request: Request,uid:str,use_id:str):
+        return await research_response(request,"write",evidence.change_use,uid,use_id,body=True)
+
+    @router.get("/researches/{uid}/sources/{use_id}/history/{version}")
+    async def research_source_use_revision(request: Request,uid:str,use_id:str,version:str):
+        if not version.isascii() or not version.isdecimal() or len(version)>9 or int(version)<1:return _error(422,"Некорректная версия")
+        return await research_response(request,"read",evidence.use_revision,uid,use_id,int(version))
+
+    @router.get("/research-media/{kind}/{uid}")
+    async def research_media(request: Request,kind:str,uid:str):
+        return await research_response(request,"read",evidence.list_attachments,kind,uid)
+
+    @router.put("/research-media/{kind}/{uid}/{asset_id}")
+    async def upload_research_media(request: Request,kind:str,uid:str,asset_id:str):
+        return await research_response(request,"write",evidence.upload,kind,uid,asset_id,body="file")
+
+    @router.get("/research-media/{kind}/{uid}/{asset_id}")
+    async def download_research_media(request: Request,kind:str,uid:str,asset_id:str):
+        return await research_response(request,"read",evidence.download,kind,uid,asset_id)
 
     @router.get("/notes")
     async def list_notes(request: Request):

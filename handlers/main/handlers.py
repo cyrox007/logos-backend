@@ -500,7 +500,7 @@ def get_public_attachment(request:Request,slug:str,asset_id:UUID) -> Response:
             item=next((row for row in ((metadata or {}).get('reading_context') or {}).get('attachments',[]) if row['asset_id']==str(asset_id)),None)
             if not item:return Response(status_code=404,headers=headers)
             m=_MEDIA.c
-            row=db.execute(select(m.private_image,m.mime_type,m.size_bytes,m.sha256).where(m.id==asset_id,m.is_public.is_(False),m.private_image.is_not(None),m.size_bytes.between(1,MAX_IMAGE_BYTES),m.mime_type.in_(tuple(_ALLOWED)))).one_or_none()
+            row=db.execute(select(m.private_image,m.mime_type,m.size_bytes,m.sha256).where(m.id==asset_id,m.scope=="article_editor",m.is_public.is_(False),m.private_image.is_not(None),m.size_bytes.between(1,MAX_IMAGE_BYTES),m.mime_type.in_(tuple(_ALLOWED)))).one_or_none()
             if row is None or row.mime_type!=item['mime_type'] or row.size_bytes!=item['size_bytes'] or row.sha256!=item['sha256']:
                 return Response(status_code=404,headers=headers)
             data=bytes(row.private_image)

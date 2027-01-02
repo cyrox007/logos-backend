@@ -33,7 +33,7 @@ def list_categories(db):
     from components.editorial_media import CATEGORY_COVER, _MEDIA
     cover = CATEGORY_COVER.c
     covers = {row.category_id: row for row in db.execute(select(cover.category_id,cover.source_asset_id,cover.alt_text,_MEDIA.c.original_name)
-        .select_from(CATEGORY_COVER.join(_MEDIA,cover.source_asset_id==_MEDIA.c.id))).all()}
+        .select_from(CATEGORY_COVER.join(_MEDIA,cover.source_asset_id==_MEDIA.c.id)).where(_MEDIA.c.scope=="article_editor")).all()}
     return [{**_payload(row), **({"cover_asset_id":str(covers[row["id"]].source_asset_id),
             "cover_alt":covers[row["id"]].alt_text,"cover_name":covers[row["id"]].original_name} if row["id"] in covers else {})} for row in rows]
 

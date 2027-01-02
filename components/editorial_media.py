@@ -25,7 +25,7 @@ _MEDIA = table(
     column("size_bytes"), column("alt_text"), column("is_public"),
     column("created_at", DateTime(timezone=True)), column("extension"), column("storage_key"),
     column("sha256"), column("private_image", LargeBinary), column("rights_holder"),
-    column("source_note"), column("metadata_version"),
+    column("source_note"), column("metadata_version"), column("scope"), column("owner_uid", Uuid),
 )
 
 
@@ -75,7 +75,7 @@ def _metadata():
 def list_editor_media(session, *, before, query=""):
     """Только метаданные; вызывающий код отдельно проверяет допуск редактора."""
     m = _MEDIA.c
-    q = select(*_metadata())
+    q = select(*_metadata()).where(m.scope=="article_editor")
     if not isinstance(query, str) or len(query)>120 or "\0" in query:
         raise ValueError("Некорректный поиск")
     if query.strip():
@@ -95,7 +95,7 @@ def list_editor_media(session, *, before, query=""):
 
 def _previewable():
     m = _MEDIA.c
-    return (m.is_public.is_(False), m.private_image.is_not(None),
+    return (m.scope=="article_editor", m.is_public.is_(False), m.private_image.is_not(None),
             m.mime_type.in_(tuple(_FORMATS)), m.size_bytes.between(1, MAX_IMAGE_BYTES))
 
 
@@ -150,7 +150,7 @@ def private_media_bytes(session):
     """Called under media_reference_guard: live bytes plus unexpired staging."""
     session.execute(text('DELETE FROM editor_article_imports WHERE expires_at <= now()'))
     session.execute(text('DELETE FROM editor_article_import_cancellations WHERE expires_at <= now()'))
-    used = session.execute(select(func.coalesce(func.sum(_MEDIA.c.size_bytes), 0)).where(_MEDIA.c.private_image.is_not(None))).scalar_one()
+    used = session.execute(select(func.coalesce(func.sum(_MEDIA.c.size_bytes), 0)).where(_MEDIA.c.scope=="article_editor",_MEDIA.c.private_image.is_not(None))).scalar_one()
     reserved = session.scalar(text('SELECT COALESCE(sum(normalized_bytes),0) FROM editor_article_import_images WHERE image_bytes IS NOT NULL'))
     return used + reserved
 
@@ -235,7 +235,7 @@ def update_metadata(db, uid, payload):
     if type(payload["expected_version"]) is not int:
         raise ValueError("Некорректная версия")
     m = _MEDIA.c
-    row = db.execute(update(_MEDIA).where(m.id==uid, m.private_image.is_not(None), m.is_public.is_(False),
+    row = db.execute(update(_MEDIA).where(m.id==uid, m.scope=="article_editor", m.private_image.is_not(None), m.is_public.is_(False),
         m.metadata_version==payload["expected_version"]).values(**values,metadata_version=m.metadata_version+1)
         .returning(*_metadata())).one_or_none()
     if row is None:
@@ -245,11 +245,14 @@ def update_metadata(db, uid, payload):
 
 def read_private_pdf(db, uid):
     m = _MEDIA.c
-    return db.execute(select(m.private_image).where(m.id==uid,m.mime_type=="application/pdf",
+    return db.execute(select(m.private_image).where(m.id==uid,m.scope=="article_editor",m.mime_type=="application/pdf",
         m.is_public.is_(False),m.private_image.is_not(None))).scalar_one_or_none()
 
 
 def media_usage(db, uid):
+    if not db.scalar(select(_MEDIA.c.id).where(_MEDIA.c.id==uid,_MEDIA.c.scope=="article_editor")):
+        # Unknown/private identities return the same neutral result; never scan private IDs.
+        return {key:False for key in ("articles","draft_history","published_history","snapshots","category_covers","site_logo","page_blocks")}
     # Conservative check across live, draft, history, cover and CMS blocks.
     # A textual legacy reference prevents deletion too, rather than risking loss.
     rules = {
@@ -272,7 +275,7 @@ def delete_unused_media(db, uid, version):
     if any(media_usage(db, uid).values()):
         raise MediaInUse("Файл используется в материалах или исторических версиях")
     m = _MEDIA.c
-    deleted = db.execute(delete(_MEDIA).where(m.id==uid,m.private_image.is_not(None),m.is_public.is_(False),
+    deleted = db.execute(delete(_MEDIA).where(m.id==uid,m.scope=="article_editor",m.private_image.is_not(None),m.is_public.is_(False),
         m.metadata_version==version).returning(m.id)).scalar_one_or_none()
     if deleted is None:
         raise MediaVersionConflict("Файл изменён или отсутствует")

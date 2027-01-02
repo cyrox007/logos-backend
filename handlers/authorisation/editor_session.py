@@ -22,6 +22,7 @@ from components.auth import editor_admin
 from components import editorial_article_import as article_import
 from components import editorial_research as research
 from components import editorial_notes as notes
+from components import editorial_research_links as research_links
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1136,6 +1137,18 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
         if not version.isascii() or not version.isdecimal() or len(version) > 9 or int(version) < 1:
             return _error(422, "Некорректная версия")
         return await research_response(request, "read", research.revision, uid, int(version))
+
+    @router.get("/researches/{uid}/links")
+    async def get_research_links(request: Request, uid: str):
+        return await research_response(request, "read", research_links.read, uid)
+
+    @router.get("/researches/{uid}/link-options")
+    async def research_link_options(request: Request, uid: str):
+        return await research_response(request, "read", research_links.options, uid, query=True)
+
+    @router.put("/researches/{uid}/links")
+    async def change_research_links(request: Request, uid: str):
+        return await research_response(request, "write", research_links.change, uid, body=True)
 
     @router.get("/notes")
     async def list_notes(request: Request):

@@ -9,10 +9,13 @@ from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-from sqlalchemy import Uuid, column, delete, exists, func, insert, literal, select, table, update
+from sqlalchemy import Uuid, and_, column, delete, exists, func, insert, literal, or_, select, table, update
 from sqlalchemy.orm import Session
 
 EDITOR_SESSION_LIFETIME = timedelta(hours=8)
+REMEMBERED_SESSION_LIFETIME = timedelta(days=30)
+REMEMBERED_IDLE_LIFETIME = timedelta(days=7)
+_IDLE_RENEW_THRESHOLD = timedelta(days=6)
 _TOKEN = re.compile(r"logos_ed_[0-9a-f]{64}")
 _ACCESS_KEY = re.compile(r"logos_key_[0-9a-f]{64}")
 _GRANTS = table(
@@ -22,7 +25,7 @@ _GRANTS = table(
 _USERS = table("users", column("uid", Uuid), column("is_deleted"))
 _SESSIONS = table(
     "editor_sessions", column("token_digest"), column("user_uid", Uuid),
-    column("expires_at"), column("revoked_at"),
+    column("expires_at"), column("idle_expires_at"), column("revoked_at"),
 )
 
 
@@ -40,18 +43,19 @@ def _eligible_grants():
     return _GRANTS.join(_USERS, (_USERS.c.uid == _GRANTS.c.user_uid) & _GRANTS.c.blocked.is_(False))
 
 
-def issue_after_verified_login(session: Session, verified_user_uid: UUID) -> str:
+def issue_after_verified_login(session: Session, verified_user_uid: UUID, *, remember=False) -> str:
     """Вызывать только после надёжного входа; не передавать ID из HTTP-тела."""
-    if not isinstance(verified_user_uid, UUID):
+    if not isinstance(verified_user_uid, UUID) or type(remember) is not bool:
         raise EditorAccessDenied("Нет действующей редакционной сессии")
     token = "logos_ed_" + secrets.token_hex(32)
     digest = _digest(token)
-    expiry = func.now() + EDITOR_SESSION_LIFETIME
+    expiry = func.now() + (REMEMBERED_SESSION_LIFETIME if remember else EDITOR_SESSION_LIFETIME)
+    idle = func.now() + REMEMBERED_IDLE_LIFETIME if remember else literal(None)
     # Вставка от текущего явного допуска. Каскадный FK не позволяет сохранить
     # сессию для удалённого допуска, в том числе при параллельном отзыве.
     row = session.execute(insert(_SESSIONS).from_select(
-        ("token_digest", "user_uid", "expires_at"),
-        select(literal(digest), _GRANTS.c.user_uid, expiry)
+        ("token_digest", "user_uid", "expires_at", "idle_expires_at"),
+        select(literal(digest), _GRANTS.c.user_uid, expiry, idle)
         .select_from(_eligible_grants()).where(
             _GRANTS.c.user_uid == verified_user_uid, _USERS.c.is_deleted.is_(False),
         ),
@@ -61,18 +65,63 @@ def issue_after_verified_login(session: Session, verified_user_uid: UUID) -> str
     return token
 
 
-def resolve_editor(session: Session, token: str) -> UUID:
-    digest = _digest(token)
-    match = session.execute(select(_SESSIONS.c.user_uid).where(
-        _SESSIONS.c.token_digest == digest, _SESSIONS.c.revoked_at.is_(None),
+def _session_validity():
+    return (
+        _SESSIONS.c.revoked_at.is_(None),
         _SESSIONS.c.expires_at > func.statement_timestamp(),
-        exists(select(1).select_from(_eligible_grants()).where(
-            _GRANTS.c.user_uid == _SESSIONS.c.user_uid, _USERS.c.is_deleted.is_(False),
-        )),
+        or_(_SESSIONS.c.idle_expires_at.is_(None),
+            _SESSIONS.c.idle_expires_at > func.statement_timestamp()),
+    )
+
+
+def _session_filters(digest):
+    eligible = exists(select(1).select_from(_eligible_grants()).where(
+        _GRANTS.c.user_uid == _SESSIONS.c.user_uid, _USERS.c.is_deleted.is_(False),
+    ))
+    return (_SESSIONS.c.token_digest == digest, *_session_validity(), eligible)
+
+
+def _idle_due():
+    return and_(
+        _SESSIONS.c.idle_expires_at.is_not(None),
+        _SESSIONS.c.idle_expires_at < func.least(
+            _SESSIONS.c.expires_at, func.statement_timestamp() + _IDLE_RENEW_THRESHOLD,
+        ),
+    )
+
+
+def resolve_editor(session: Session, token: str) -> UUID:
+    match = session.execute(select(_SESSIONS.c.user_uid).where(
+        *_session_filters(_digest(token)),
     )).scalar_one_or_none()
     if match is None:
         raise EditorAccessDenied("Нет действующей редакционной сессии")
     return match
+
+
+def resolve_editor_idle(session: Session, token: str) -> tuple[UUID, bool]:
+    """Read the current session and renewal eligibility under the grant lock."""
+    row = session.execute(select(_SESSIONS.c.user_uid, _idle_due()).where(
+        *_session_filters(_digest(token)),
+    )).one_or_none()
+    if row is None:
+        raise EditorAccessDenied("Нет действующей редакционной сессии")
+    return row[0], bool(row[1])
+
+
+def renew_editor_idle(session: Session, token: str, uid: UUID) -> None:
+    """Only after successful grant/role/owner checks; never resurrect expiry."""
+    # Grant is locked by require_editor_permission, in the same order as
+    # password/role revocation. An intervening logout must not be undone.
+    renewed = session.execute(update(_SESSIONS).where(
+        *_session_filters(_digest(token)), _SESSIONS.c.user_uid == uid, _idle_due(),
+    ).values(
+        idle_expires_at=func.least(
+            _SESSIONS.c.expires_at, func.statement_timestamp() + REMEMBERED_IDLE_LIFETIME,
+        ),
+    ).returning(_SESSIONS.c.user_uid)).scalar_one_or_none()
+    if renewed != uid:
+        raise EditorAccessDenied("Нет действующей редакционной сессии")
 
 
 def revoke_editor_session(session: Session, token: str) -> bool:
@@ -148,7 +197,7 @@ def set_editor_password(session: Session, uid: UUID, login: str, password: str) 
     ).values(revoked_at=func.statement_timestamp()))
 
 
-def login_with_editor_password(session: Session, login, password) -> str:
+def login_with_editor_password(session: Session, login, password, *, remember=False) -> str:
     denied = EditorAccessDenied("Неверный логин или пароль")
     if not isinstance(login, str) or len(login) > 64 or not isinstance(password, str) or not 1 <= len(password) <= 128:
         raise denied
@@ -165,7 +214,7 @@ def login_with_editor_password(session: Session, login, password) -> str:
     if not match or _lock_editor_grant(session, match.user_uid,
             _GRANTS.c.login_name == login, _GRANTS.c.password_digest == match.password_digest) is None:
         raise denied
-    return issue_after_verified_login(session, match.user_uid)
+    return issue_after_verified_login(session, match.user_uid, remember=remember)
 
 
 def _browser_digest(secret):
@@ -221,8 +270,7 @@ def finish_qr_login(session: Session, request_id: UUID, browser_secret: str):
         return "pending", None
 
     s = _SESSIONS
-    valid_approval = (s.c.token_digest == qr.approved_session, s.c.revoked_at.is_(None),
-                      s.c.expires_at > func.statement_timestamp())
+    valid_approval = (s.c.token_digest == qr.approved_session, *_session_validity())
     uid = session.execute(select(s.c.user_uid).where(*valid_approval)).scalar_one_or_none()
     if uid is None or _lock_editor_grant(session, uid) is None:
         return "gone", None

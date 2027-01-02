@@ -3,7 +3,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision='logos_0030_change_proposals'
-down_revision='logos_0029_note_transfer'
+down_revision='logos_auth_remember_device'
 branch_labels=None
 depends_on=None
 

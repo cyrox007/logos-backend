@@ -21,7 +21,8 @@ class ChangeProposals(TestCase):
         self.assertEqual(target.host,'127.0.0.1');self.assertTrue(target.database.endswith('_test'));self.assertEqual((urlsplit(origin).scheme,urlsplit(origin).hostname),('https','127.0.0.1'))
         engine=create_engine(target);self.addCleanup(engine.dispose)
         scripts=ScriptDirectory.from_config(Config('alembic.ini'))
-        self.assertEqual(scripts.get_revision('logos_0030_change_proposals').down_revision,'logos_0029_note_transfer')
+        self.assertEqual(scripts.get_revision('logos_0030_change_proposals').down_revision,'logos_auth_remember_device')
+        self.assertEqual(scripts.get_revision('logos_auth_remember_device').down_revision,'logos_0029_note_transfer')
         with engine.connect() as c:self.assertEqual(c.scalars(text('SELECT version_num FROM alembic_version')).all(),[scripts.get_current_head()])
         users=[uuid4(),uuid4(),uuid4()];tokens=[];pubid=uuid4();otherpub=uuid4();slug='transfer-'+pubid.hex
         with Session(engine) as db,db.begin():
@@ -105,5 +106,5 @@ class ChangeProposals(TestCase):
         call('POST',draft+'/publish',200,{'expected_version':4,'expected_state_version':later['state_version']},account=1)
         dump=json.dumps(call('GET',public,200,account=None),ensure_ascii=False)
         self.assertIn('Ручная редакция',dump);self.assertNotIn(private,dump);self.assertNotIn(first['id'],dump);self.assertNotIn(second['id'],dump)
-        with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_0029_note_transfer')
-        cleanup();command.downgrade(Config('alembic.ini'),'logos_0029_note_transfer');command.upgrade(Config('alembic.ini'),'head')
+        with self.assertRaises(DBAPIError):command.downgrade(Config('alembic.ini'),'logos_auth_remember_device')
+        cleanup();command.downgrade(Config('alembic.ini'),'logos_auth_remember_device');command.upgrade(Config('alembic.ini'),'head')

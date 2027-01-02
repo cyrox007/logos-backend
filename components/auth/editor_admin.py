@@ -128,8 +128,9 @@ def change_user(db, token, uid, payload):
 
 def list_sessions(db, token, uid):
     require_editor_permission(db, token, "users")
-    rows = db.execute(text("""SELECT session_uid,created_at,expires_at FROM editor_sessions
+    rows = db.execute(text("""SELECT session_uid,created_at,least(expires_at,coalesce(idle_expires_at,expires_at)) AS expires_at FROM editor_sessions
         WHERE user_uid=:uid AND revoked_at IS NULL AND expires_at>statement_timestamp()
+        AND (idle_expires_at IS NULL OR idle_expires_at>statement_timestamp())
         ORDER BY created_at DESC LIMIT 100"""), {"uid": uid}).mappings().all()
     return {"items": [{"id": str(row["session_uid"]), "created_at": row["created_at"].isoformat(),
                         "expires_at": row["expires_at"].isoformat()} for row in rows]}

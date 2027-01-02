@@ -24,8 +24,12 @@ const outcome=(value,isError=false)=>({content:[{type:'text',text:JSON.stringify
 const failure=(code,extra={})=>outcome({error:code,...extra},true);
 const exact=(value,keys)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));
 const uid=v=>typeof v==='string'&&UID.test(v),uid4=v=>typeof v==='string'&&UID4.test(v);
-const title=v=>typeof v==='string'&&v.trim().length>0&&[...v].length<=255;
-const content=v=>typeof v==='string'&&v.length>0&&enc.encode(v).length<=MAX_CONTENT&&!v.includes('\0');
+// Match Python str.strip() used by _draft_title, including C0 separators
+// and NEL, but NOT the ECMAScript-only BOM whitespace. Content is unchanged.
+const canonicalTitle=v=>v.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/gu,'');
+const unicode=v=>typeof v==='string'&&!v.includes('\0')&&!/[\ud800-\udfff]/u.test(v);
+const title=v=>unicode(v)&&canonicalTitle(v).length>0&&[...canonicalTitle(v)].length<=255;
+const content=v=>unicode(v)&&v.length>0&&enc.encode(v).length<=MAX_CONTENT;
 const version=v=>Number.isSafeInteger(v)&&v>=0&&v<=2147483647;
 async function digest(text){const bytes=await crypto.subtle.digest('SHA-256',enc.encode(text));return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,'0')).join('')}
 function configuration(env){
@@ -63,22 +67,36 @@ function clean(name,value,args){
   if(!exact(value,['items'])||!Array.isArray(value.items)||value.items.length>1000||!value.items.every(i=>exact(i,['id','title','slug','parent_id','is_visible'])&&uid(i.id)&&typeof i.title==='string'&&typeof i.slug==='string'&&(i.parent_id===null||uid(i.parent_id))&&typeof i.is_visible==='boolean'))throw Error();return value;
  }
  if(!exact(value,['publication_id','version','state_version','title','content','category_id','status'])||value.publication_id!==args.uid||!version(value.version)||!version(value.state_version)||typeof value.title!=='string'||typeof value.content!=='string'||enc.encode(value.content).length>MAX_CONTENT||!(value.category_id===null||uid(value.category_id))||value.status!=='draft')throw Error();
+ // A successful HTTP status is not a trusted write receipt by itself. The
+ // exact stored title/body/category must match this request. Initial creation
+ // and replay can only return v1/state0. save_draft either leaves an exact
+ // no-op at the expected version or increments it once, never the state.
+ if(name==='create_draft'||name==='update_draft'){
+  if(value.title!==canonicalTitle(args.title)||value.content!==args.content||value.category_id!==args.category_id)throw Error();
+  if(name==='create_draft'&&(value.version!==1||value.state_version!==0))throw Error();
+  if(name==='update_draft'&&(value.state_version!==args.expected_state_version||!(value.version===args.expected_version||value.version===args.expected_version+1)))throw Error();
+ }
  return value;
 }
 const errors=new Set(['authorization_required','scope_denied','transport_denied','grant_limit','draft_conflict','draft_unsupported','not_found','invalid_request','unavailable','rate_limit','busy']);
+const knownStatus={authorization_required:[401],scope_denied:[403],transport_denied:[403],grant_limit:[429],draft_conflict:[409],draft_unsupported:[409],not_found:[404],invalid_request:[415,422],rate_limit:[429],busy:[429]};
+// Never retry a write automatically or emit a new UUID. Return only the
+// original identity and instruction to retain the exact original arguments.
+const uncertain=(name,args)=>failure('outcome_uncertain',{retry_same_request:true,uid:args.uid,...(name==='update_draft'?{request_id:args.request_id}:{})});
 // userId is supplied only by the existing Sites runtime request header,
 // never by params.arguments. Existing private Site/App/plugin IDs are retained.
 export async function callLogos(name,args,userId,env,fetchImpl=fetch){
  const config=configuration(env);if(!config)return failure('connection_not_configured');
  if(typeof userId!=='string'||!userId||userId.length>512||await digest(userId)!==config.ownerHash)return failure('identity_denied');
  const request=plan(name,args);if(!request)return failure('invalid_arguments');
+ const mutation=name==='create_draft'||name==='update_draft';
  const headers={'Authorization':'Bearer '+config.token,'Accept':'application/json'};let body;
  if(request.body){body=JSON.stringify(request.body);if(enc.encode(body).length>MAX_JSON)return failure('size_limit');headers['Content-Type']='application/json';}
  try{
   const response=await fetchImpl(config.origin+api+request.path,{method:request.method,headers,body,redirect:'error',signal:AbortSignal.timeout(10000),cache:'no-store'});
   const value=await boundedJSON(response);
-  if(!response.ok){const code=errors.has(value?.code)?value.code:'request_failed';const current=code==='draft_conflict'&&version(value?.current_version)?{current_version:value.current_version}:{};return failure(code,{status:response.status,...current});}
-  if(response.status!==200&&!(name==='create_draft'&&response.status===201))return failure('invalid_response');
+  if(!response.ok){const code=errors.has(value?.code)?value.code:'request_failed';if(mutation&&!knownStatus[code]?.includes(response.status))return uncertain(name,args);const current=code==='draft_conflict'&&version(value?.current_version)?{current_version:value.current_version}:{};return failure(code,{status:response.status,...current});}
+  if(response.status!==200&&!(name==='create_draft'&&response.status===201))return mutation?uncertain(name,args):failure('invalid_response');
   return outcome(clean(name,value,args));
- }catch{return failure('connection_or_response_failed');}
+ }catch{return mutation?uncertain(name,args):failure('connection_or_response_failed');}
 }

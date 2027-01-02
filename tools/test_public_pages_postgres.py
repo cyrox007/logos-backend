@@ -414,3 +414,112 @@ class PublicPagesHTTPContract(TestCase):
             conn.execute(text('UPDATE publications SET is_published=false WHERE id=:id'),{'id':ids[0]})
         call(canonical,404);call('/authors/'+str(author),404)
         sitemap,_=call('/sitemap.xml',200);self.assertNotIn(main.encode(),sitemap);self.assertNotIn(str(author).encode(),sitemap)
+
+    def test_child_rubric_landing_direct_articles_visibility_and_stable_leaf(self):
+        target=make_url(_DSN)
+        self.assertEqual((target.host,urlsplit(_ORIGIN).hostname,urlsplit(_ORIGIN).scheme),('127.0.0.1','127.0.0.1','https'))
+        self.assertTrue(target.database.endswith('_test'))
+        engine=create_engine(target);self.addCleanup(engine.dispose)
+        opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=os.environ['LOGOS_EDITOR_TEST_CERT'])))
+        mark=uuid4().hex;names=['root','child','leaf','peer','hidden','privatechild','privateleaf']
+        ids={name:uuid4() for name in names};slugs={name:name+'-'+mark for name in names}
+        pubs={name:uuid4() for name in ('child','leaf','privateleaf')}
+        articles={name:'article-'+uid.hex for name,uid in pubs.items()}
+        alias='alias-'+mark
+        with engine.begin() as conn:
+            for name,parent,visible,order,title in [
+                ('root',None,True,0,'Богословие стенда'),
+                ('child','root',True,10,'Церковная история'),
+                ('leaf',None,True,0,'История Древней Церкви'),
+                ('peer','root',True,20,'Догматика <стенд>'),
+                ('hidden','root',False,0,'Назначение закрыто'),
+                ('privatechild','hidden',True,0,'Скрытый потомок'),
+                ('privateleaf','privatechild',True,0,'Скрытая третья ступень'),
+            ]:
+                conn.execute(text('INSERT INTO categories(id,slug,title,parent_id,is_visible,sort_order) VALUES(:id,:slug,:title,:parent,:visible,:order)'),
+                    dict(id=ids[name],slug=slugs[name],title=title,parent=ids[parent] if parent else None,visible=visible,order=order))
+            conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),dict(slug=alias,id=ids['privateleaf']))
+            for name,uid in pubs.items():
+                conn.execute(text("""INSERT INTO publications(id,slug,title,content,source_type,category_id,draft_category_id,is_published,published_at)
+                    VALUES(:id,:slug,:title,'<p>Публичный текст стенда</p>','article',:cat,:cat,true,'2020-05-12T12:00:00Z')"""),
+                    dict(id=uid,slug=articles[name],title='Материал '+name,cat=ids[name]))
+        def cleanup():
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM publications WHERE id=ANY(:ids)'),{'ids':list(pubs.values())})
+                conn.execute(text('DELETE FROM category_slug_aliases WHERE category_id=:id'),{'id':ids['privateleaf']})
+                for name in reversed(names):
+                    conn.execute(text('DELETE FROM categories WHERE id=:id'),{'id':ids[name]})
+        self.addCleanup(cleanup)
+        def call(path,status=200,method='GET'):
+            try:r=opener.open(Request(_ORIGIN+path,method=method),timeout=7)
+            except HTTPError as exc:r=exc
+            with r:
+                body=r.read();self.assertEqual(r.status,status,body[:300]);return body,r.headers
+        def json_get(path,status=200):return json.loads(call('/api/public/v1/sites/logos'+path,status)[0])
+        def path(name):return '/catalog/'+slugs[name]
+        def article(name):return path(name)+'/'+articles[name]
+        canonical=_ORIGIN+article('leaf')
+        self.assertEqual(HeadData(call(article('leaf'))[0].decode()).canonical,[canonical])
+        # Moving a leaf to level three changes only navigation, not its public URL.
+        with engine.begin() as conn:
+            conn.execute(text('UPDATE categories SET parent_id=:parent WHERE id=:id'),dict(parent=ids['child'],id=ids['leaf']))
+        self.assertEqual(HeadData(call(article('leaf'))[0].decode()).canonical,[canonical])
+        root=json_get('/categories/'+slugs['root'])
+        self.assertEqual([x['slug'] for x in root['children']],[slugs['child'],slugs['peer']])
+        sub=json_get('/categories/'+slugs['child'])
+        self.assertEqual([x['slug'] for x in sub['children']],[slugs['leaf']])
+        self.assertEqual(json_get('/categories/'+slugs['leaf'])['children'],[])
+        items=json_get('/categories')['items']
+        for name in ('hidden','privatechild','privateleaf'):
+            self.assertNotIn(slugs[name],[x['slug'] for x in items])
+            json_get('/categories/'+slugs[name],404);call(path(name),404)
+            self.assertEqual(json_get('/publications?category='+slugs[name])['pagination']['total'],0)
+        json_get('/categories/'+alias,404);call('/catalog/'+alias,404)
+        self.assertEqual(json_get('/publications?category='+alias)['items'],[])
+        # Category listings continue to include only their own primary or
+        # secondary articles, never silently aggregate all descendants.
+        self.assertEqual(json_get('/publications?category='+slugs['root'])['items'],[])
+        for name in ('child','leaf'):
+            direct=json_get('/publications?category='+slugs[name])
+            self.assertEqual([x['slug'] for x in direct['items']],[articles[name]])
+        root_html=call(path('root'))[0].decode()
+        self.assertIn('id="rubric-children-title">Подрубрики',root_html)
+        self.assertIn('href="'+path('child')+'"',root_html)
+        self.assertIn('Догматика &lt;стенд&gt;',root_html)
+        self.assertNotIn('href="'+path('leaf')+'"',root_html)
+        self.assertNotIn('Опубликованных материалов пока нет.',root_html)
+        self.assertNotIn('class="publication-list__filters"',root_html)
+        sub_html=call(path('child'))[0].decode()
+        self.assertLess(sub_html.index('class="rubric-children"'),sub_html.index('class="publication-list__filters"'))
+        self.assertIn('href="'+path('leaf')+'"',sub_html)
+        self.assertIn('href="'+article('child')+'"',sub_html)
+        self.assertNotIn('href="'+article('leaf')+'"',sub_html)
+        self.assertIn('method="get" action="'+path('child')+'"',sub_html)
+        self.assertIn('type="date" name="from"',sub_html)
+        filtered,headers=call(path('child')+'?from=2021-01-01&to=2021-01-02')
+        self.assertEqual(headers['X-Robots-Tag'],'noindex, nofollow')
+        filtered=filtered.decode()
+        self.assertIn('class="publication-period" open',filtered)
+        self.assertIn('value="2021-01-01"',filtered)
+        self.assertIn('Материалы не найдены.',filtered)
+        self.assertIn('href="'+path('leaf')+'"',filtered)
+        self.assertNotIn('href="'+article('child')+'"',filtered)
+        self.assertIn('href="'+path('child')+'">Сбросить даты',filtered)
+        call(path('child')+'?page=2',404)
+        # Published text remains public without exposing the hidden rubric.
+        item=json_get('/publications/'+articles['privateleaf'])['item']
+        self.assertIsNone(item['category'])
+        self.assertNotIn(slugs['privateleaf'],json.dumps(item))
+        _,headers=call(article('privateleaf'),301)
+        self.assertEqual(headers['Location'],'/catalog/materials/'+articles['privateleaf'])
+        sitemap=call('/sitemap.xml')[0].decode()
+        self.assertIn(canonical,sitemap)
+        for name in ('root','child','leaf','peer'):
+            self.assertIn(_ORIGIN+path(name),sitemap)
+        for name in ('hidden','privatechild','privateleaf'):
+            self.assertNotIn(_ORIGIN+path(name),sitemap)
+        self.assertNotIn('/catalog/'+alias,sitemap)
+        from components.editorial_relationships import public_targets
+        with engine.connect() as conn:
+            rows=public_targets(conn,[str(pubs['leaf']),str(pubs['privateleaf'])])
+            self.assertEqual([r['category_slug'] for r in rows],[slugs['leaf'],'materials'])

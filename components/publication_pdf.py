@@ -22,7 +22,7 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from components.editorial_drafts import CATEGORY, DraftImageInvalid, _draft_image_ids, render_reading_html
+from components.editorial_drafts import DraftImageInvalid, _draft_image_ids, render_reading_html
 from components.editorial_media import PUBLIC_IMAGE
 
 MAX_HTML_BYTES = 512 * 1024
@@ -167,7 +167,8 @@ def _load_snapshot(slug,expected_version,deadline,db=None):
             raise PdfLimit('Статья слишком велика для PDF')
         category=None
         if row['category_id'] is not None:
-            category=db.execute(select(CATEGORY.c.slug).where(CATEGORY.c.id==row['category_id'],CATEGORY.c.is_visible.is_(True))).scalar_one_or_none()
+            from components.editorial_categories import public_category_rows
+            category=next((item['slug'] for item in public_category_rows(db) or [] if item['id']==row['category_id']),None)
         _check(deadline)
         canonical=site_origin()+article_path({'slug':row['slug'],'category':{'slug':category} if category else None})
         ids=_draft_image_ids(raw)

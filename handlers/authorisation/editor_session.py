@@ -28,6 +28,7 @@ from components import editorial_sources_private as evidence
 from components import editorial_research_claims as claims
 from components import editorial_private_search as private_search
 from components import editorial_note_import as note_import
+from components.editorial_markdown import MarkdownDiagnostic
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1133,6 +1134,8 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(409, "Лимит приватных вложений исчерпан")
         except research.ResearchConflict:
             return _error(409, "Сессия или версия изменилась. Проверьте текущие данные.")
+        except MarkdownDiagnostic as exc:
+            return JSONResponse({"detail":"Markdown требует ручной проверки","code":"markdown_unsupported","reason":exc.reason,"line":exc.line}, status_code=422, headers=_PRIVATE_HEADERS)
         except (ValueError, TypeError, RecursionError):
             return _error(422, "Проверьте параметры исследования")
         except SQLAlchemyError:

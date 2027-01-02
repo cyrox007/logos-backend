@@ -163,6 +163,7 @@ jobs:
           python -m unittest discover -s tools -p 'test_editorial_archive_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_cycles_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
           python -m unittest discover -s tools -p 'test_editorial_private_search_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
+          python -m unittest discover -s tools -p 'test_editorial_note_import_postgres.py' -v 2>&1 | tee -a "$work/results.txt"
 
           # Verify the same hosted routes and API with a non-default entry, then with editorial hosting off.
           kill "$server"

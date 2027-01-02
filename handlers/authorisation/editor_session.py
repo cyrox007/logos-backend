@@ -27,6 +27,7 @@ from components import editorial_methodology as methodology
 from components import editorial_sources_private as evidence
 from components import editorial_research_claims as claims
 from components import editorial_private_search as private_search
+from components import editorial_note_import as note_import
 from components.editorial_drafts import _draft_image_ids
 from starlette.requests import ClientDisconnect
 
@@ -1140,10 +1141,33 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             from urllib.parse import quote
             name,data=result
             return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
-        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create):
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create,note_import.commit):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/note-imports/preview")
+    async def preview_note_import(request: Request):
+        return await research_response(request, "create", note_import.preview, body=True)
+
+    @router.post("/note-imports/commit")
+    async def commit_note_import(request: Request):
+        return await research_response(request, "create", note_import.commit, body=True)
+
+    @router.get("/note-imports")
+    async def list_note_import_receipts(request: Request):
+        return await research_response(request,"read",note_import.list_receipts,query=True)
+
+    @router.get("/note-imports/{uid}")
+    async def note_import_receipt(request: Request, uid: str):
+        return await research_response(request, "read", note_import.get_receipt, uid)
+
+    @router.get("/note-imports/{uid}/original")
+    async def note_import_original(request: Request, uid: str):
+        response=await research_response(request,"read",note_import.original,uid)
+        response.headers["X-Robots-Tag"]="noindex, nofollow"
+        response.headers["Cross-Origin-Resource-Policy"]="same-origin"
+        return response
 
     @router.post("/research-search")
     async def search_workshop(request: Request):

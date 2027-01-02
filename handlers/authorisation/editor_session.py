@@ -1399,6 +1399,79 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             return _error(422, "Для просмотра допустим только параметр view=preview")
         return await draft_response(request, publication_id, preview=bool(query))
 
+    # M09: existing draft permission, exact expected actor and private note ownership.
+    from components import editorial_note_transfer as note_transfer
+
+    def _note_transfer_operation(token, expected_actor, publication_id, operation, *args):
+        with Database.connect_database(editor=True) as db, db.begin():
+            uid = _publication_id(publication_id)
+            context = require_editor_permission(db, token, "write", uid)
+            if context.uid != expected_actor:
+                raise research.ResearchActorMismatch()
+            result = (note_transfer.transfer(db, context.uid, uid, *args)
+                      if operation == "transfer" else note_transfer.preview(db, context.uid, *args))
+            after = require_editor_permission(db, token, "write", uid)
+            if after.uid != expected_actor or resolve_editor(db, token) != expected_actor:
+                raise EditorAccessDenied()
+            return result
+
+    async def _note_transfer_response(request, publication_id, operation):
+        if not allowed(request, same_origin_read=request.method == "GET"):
+            return _error(403, "Перенос доступен только на сайте Логоса")
+        token = request.cookies.get(_COOKIE)
+        if not token:
+            return _error(401, "Сессия редактора недействительна")
+        actors = request.headers.getlist("x-logos-research-actor")
+        try:
+            if len(actors) != 1 or request.headers.get("content-encoding"):
+                raise ValueError()
+            actor = research._uid(actors[0])
+            if operation == "transfer":
+                if request.query_params:
+                    raise ValueError()
+                # Body is bounded; actor and draft ACL are checked before any DB mutation.
+                with_payload, error = await _read_json(request, 16384)
+                if error is not None:
+                    return error
+                args = (with_payload,)
+            else:
+                params = dict(request.query_params)
+                if len(request.query_params.multi_items()) != 2 or set(params) != {"note_id", "version"}:
+                    raise ValueError()
+                v = params["version"]
+                if not v.isascii() or not v.isdecimal() or len(v)>9 or int(v)<1:
+                    raise ValueError()
+                args = (params["note_id"], int(v))
+            result = await run_in_threadpool(_note_transfer_operation, token, actor, publication_id, operation, *args)
+        except EditorPermissionDenied:
+            return _error(403, "Недостаточно редакционных полномочий")
+        except EditorAccessDenied:
+            return _error(401, "Сессия редактора недействительна")
+        except (DraftNotFound, research.ResearchNotFound):
+            return _error(404, "Черновик или версия заметки недоступны")
+        except research.ResearchActorMismatch:
+            return JSONResponse({"code":"research_actor_mismatch"},status_code=409,headers=_PRIVATE_HEADERS)
+        except DraftConflict as exc:
+            return JSONResponse({"code":"draft_version_conflict","current_version":exc.current_version},status_code=409,headers=_PRIVATE_HEADERS)
+        except note_transfer.NoteTransferStateConflict as exc:
+            return JSONResponse({"code":"draft_state_conflict","current_version":exc.current_version,
+                                 "current_state_version":exc.current_state_version,"status":exc.status},status_code=409,headers=_PRIVATE_HEADERS)
+        except research.ResearchConflict:
+            return _error(409, "Не подтверждён перенос: проверьте состояние черновика")
+        except (ValueError,TypeError,RecursionError):
+            return _error(422, "Проверьте редакцию заметки, выделение и сохранённый HTML")
+        except SQLAlchemyError:
+            return _error(503, "Перенос временно недоступен")
+        return JSONResponse(result,headers=_PRIVATE_HEADERS)
+
+    @router.get("/drafts/{publication_id}/note-transfer/source")
+    async def note_transfer_source(request: Request, publication_id: str):
+        return await _note_transfer_response(request,publication_id,"preview")
+
+    @router.post("/drafts/{publication_id}/note-transfer")
+    async def transfer_note(request: Request, publication_id: str):
+        return await _note_transfer_response(request,publication_id,"transfer")
+
     async def history_response(request, publication_id, version=None):
         if not allowed(request, same_origin_read=True):
             return _error(403, "Черновики доступны только на сайте Логоса")

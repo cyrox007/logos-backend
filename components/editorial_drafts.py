@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from components.auth.editor_sessions import resolve_editor
+from components.flow_lanes import lane_markers
 
 _MAX_VERSION = 2_147_483_647
 _MAX_CONTENT_BYTES = 512 * 1024
@@ -684,8 +685,9 @@ class _ReadingHtml(HTMLParser):
                       "table", "thead", "tbody", "tr", "th", "td", "figure", "figcaption"})
     hidden = frozenset({"script", "style", "iframe", "object", "svg", "math", "template", "noscript"})
 
-    def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None):
+    def __init__(self, *, collect_images=False, available_images=frozenset(), public_images=None, lane_positions=frozenset()):
         super().__init__(convert_charrefs=True)
+        self.lane_positions = lane_positions
         self.parts = []
         self.suppressed = []
         self.collect_images = collect_images
@@ -803,6 +805,8 @@ class _ReadingHtml(HTMLParser):
                 self.lists.append((tag, graph))
                 if tag == "ol" and kind == "flow":
                     self.parts.append('<ol data-logos-block="flow" role="list">')
+                elif tag == "ol" and kind in {"flow-lanes", "flow-lane"} and self.getpos() in self.lane_positions:
+                    self.parts.append(f'<ol data-logos-block="{kind}" role="list">')
                 else:
                     self.parts.append(f"<{tag}>")
             elif tag == "li":
@@ -839,7 +843,8 @@ class _ReadingHtml(HTMLParser):
 
 
 def _parse_reading_html(content: str, **options) -> _ReadingHtml:
-    parser = _ReadingHtml(**options)
+    _, lane_positions = lane_markers(content)
+    parser = _ReadingHtml(lane_positions=lane_positions, **options)
     parser.feed(content)
     parser.close()
     return parser

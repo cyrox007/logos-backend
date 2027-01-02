@@ -12,6 +12,7 @@ from xml.etree import ElementTree as ET
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from tools.parallel_lane_fixture import full_scale_parallel
 
 _DSN=os.getenv('LOGOS_EDITOR_TEST_DSN')
 _ORIGIN=os.getenv('LOGOS_EDITOR_TEST_HTTPS')
@@ -299,6 +300,7 @@ class PublicPagesHTTPContract(TestCase):
         metadata={'authors':[{'id':str(author),'name':'Автор контрольный','biography':'Биография контрольная'}], 'abstract':'Аннотация контрольная','keywords':['история','архив'], 'bibliography':[{'id':str(uuid4()),'description':'Проверенный источник','url':'https://example.test/scan','archive_reference':'Ф. 1, д. 2'}]}
         metadata['relationships']={'related_ids':[],'cycle_title':'','cycle_ids':[],'terms':[{'term':'Термин стенда','term_key':'термин стенда','definition':'Определение стенда'}],'genealogy':[],'labels':{}}
         info_slug='info-'+marker; private_info_slug='private-'+marker; info_id,private_info_id=uuid4(),uuid4()
+        parallel = '<figure><figcaption>Пути стенда</figcaption><ol data-logos-block="flow-lanes"><li><strong>Первый</strong><ol data-logos-block="flow-lane"><li><b>↓</b> Альфа</li></ol></li><li><strong>Второй</strong><ol data-logos-block="flow-lane"><li>Бета</li></ol></li></ol></figure>'
         hidden_meta=metadata|{'authors':[{'id':str(draft_author),'name':'Секрет черновика','biography':'Не публиковать'}]}
         with engine.begin() as conn:
             for page_id,page_slug,visible in [(info_id,info_slug,True),(private_info_id,private_info_slug,False)]:
@@ -308,7 +310,7 @@ class PublicPagesHTTPContract(TestCase):
             conn.execute(text("INSERT INTO categories(id,slug,title,is_visible) VALUES(:id,:slug,'Скрытая рубрика',false)"),{'id':hidden,'slug':hide})
             conn.execute(text('INSERT INTO category_slug_aliases(slug,category_id) VALUES(:slug,:id)'),{'slug':old,'id':cat})
             for i,slug,category_id,name,content,is_public,publish_expression,meta in [
-                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script><p><a data-logos-citation="true" href="https://example.test/first?x=1&amp;y=2" onclick="BAD_EVENT">Один источник</a><a href="https://example.test/second" data-logos-citation="true">Другой источник</a><a href="https://example.test/unmarked">Неразмеченная ссылка</a><a data-logos-citation="true" href="javascript:BAD_JS">Ссылка без перехода</a></p>',True,'now()-interval \'1 day\'',metadata),
+                (0,main,cat,title,'<h2 id="section-one">Раздел</h2><p>Полный контрольный текст.</p><script>BODY_PRIVATE_SCRIPT</script><p><a data-logos-citation="true" href="https://example.test/first?x=1&amp;y=2" onclick="BAD_EVENT">Один источник</a><a href="https://example.test/second" data-logos-citation="true">Другой источник</a><a href="https://example.test/unmarked">Неразмеченная ссылка</a><a data-logos-citation="true" href="javascript:BAD_JS">Ссылка без перехода</a></p>'+parallel+full_scale_parallel(),True,'now()-interval \'1 day\'',metadata),
                 (1,pending,cat,'БУДУЩИЙ МАТЕРИАЛ','<p>FUTURE_SECRET</p>',True,'now()+interval \'1 day\'',hidden_meta),
                 (2,draft,cat,'ЗАКРЫТЫЙ МАТЕРИАЛ','<p>DRAFT_SECRET</p>',False,'null',hidden_meta),
                 (3,detached,hidden,'Материал скрытой рубрики','<p>Публичный текст</p>',True,'now()-interval \'1 day\'',None),
@@ -350,6 +352,9 @@ class PublicPagesHTTPContract(TestCase):
         self.assertIn('data-logos-citation="true" rel="noopener noreferrer">Другой источник</a>',reading)
         self.assertNotIn('https://example.test/unmarked',reading);self.assertNotIn('BAD_EVENT',reading);self.assertNotIn('BAD_JS',reading)
 
+        expected_parallel=parallel.replace('data-logos-block="flow-lanes"','data-logos-block="flow-lanes" role="list"').replace('data-logos-block="flow-lane"','data-logos-block="flow-lane" role="list"')
+        self.assertIn(expected_parallel,document);self.assertIn(expected_parallel,reading)
+        self.assertIn(full_scale_parallel(role=True),document);self.assertIn(full_scale_parallel(role=True),reading)
         self.assertIn('logos-section-section-one',document)
         self.assertIn('Проверенный источник',document)
         ld=json.loads(''.join(head.data))

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
 from components.auth.editor_sessions import issue_after_verified_login, revoke_editor_session
 from components.editorial_media import prepare_editor_image
+from tools.parallel_lane_fixture import full_scale_parallel
 
 
 class ArticleImport(TestCase):
@@ -85,6 +86,8 @@ class ArticleImport(TestCase):
                 chunks.append(f'<figure><img src="/api/editor/import-media/{key}" alt="Иллюстрация {i+1}"><figcaption>Источник</figcaption></figure>')
             chunks.extend(['<table data-logos-block="table"><tbody><tr><td>Ячейка</td></tr></tbody></table>',
                            '<ol><li id="note"><a href="https://example.test/a@b" data-logos-citation="true">Источник</a> <a href="https://docs.google.com/document/d/synthetic-fixture" data-logos-citation="true">Ссылка для проверки редактором</a> <a href="#ref">Назад</a></li></ol>'])
+            if suffix == 'one':
+                chunks.append(full_scale_parallel())
             return {'uid':str(uuid4()),'slug':prefix+'-'+suffix,'category_id':category,'title':'Синтетическая статья','content':''.join(chunks),'images':rows},files
         def count_media():
             with engine.connect() as conn:
@@ -180,6 +183,7 @@ class ArticleImport(TestCase):
         finally:pending.close()
         self.assertEqual(snapshot(),baseline)
         p,files=packet(13,'one');uid=p['uid'];entry=route+'/'+uid
+        self.assertIn(full_scale_parallel(), p['content'])
         call('POST',route,401,p,token=None)
         call('POST',route,403,p,token=tokens[2])
         call('POST',route,403,p,request_origin='https://evil.example.test')
@@ -245,6 +249,8 @@ class ArticleImport(TestCase):
                 self.assertEqual(data,norm);self.assertEqual(hashlib.sha256(data).hexdigest(),receipt['normalized_sha256'])
                 want=want.replace(f'src="/api/editor/import-media/{row["key"]}"',f'data-logos-editor-image="{aid}"')
             self.assertEqual(draft['content'],want)
+            if p['slug'] == prefix+'-one':
+                self.assertIn(full_scale_parallel(), draft['content']); self.assertEqual(draft['content'].count('↓'),21)
             self.assertEqual(call('POST',route,200,p),completed)
         finish(p,files)
         # All completed/no-op paths are still guarded before status lookups.

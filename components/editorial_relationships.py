@@ -8,17 +8,16 @@ GENEALOGY_ORIGIN = 'https://genealogiya-i-cerkov.ru'
 ENTITY_PATH = re.compile(r'/(people|churches|places)/[a-z0-9]+(?:-[a-z0-9]+)*')
 PUB = table('publications',column('id',Uuid),column('slug'),column('title'),column('category_id',Uuid),
             column('is_published'),column('published_at'))
-CAT = table('categories',column('id',Uuid),column('slug'),column('is_visible'))
-
 def public_targets(db, values):
     ids=[parse_id(value) for value in values]
     if not ids:
         return []
-    p,c=PUB.c,CAT.c
-    q=select(p.id,p.slug,p.title,c.slug.label('category_slug')).select_from(
-        PUB.outerjoin(CAT,(p.category_id==c.id)&c.is_visible.is_(True))).where(
+    from components.editorial_categories import public_category_rows
+    categories={row['id']:row['slug'] for row in public_category_rows(db) or []}
+    p=PUB.c
+    q=select(p.id,p.slug,p.title,p.category_id).where(
         p.id.in_(ids),p.is_published.is_(True),p.published_at<=func.now())
-    by_id={row.id:{'id':str(row.id),'title':row.title,'slug':row.slug,'category_slug':row.category_slug or 'materials'} for row in db.execute(q)}
+    by_id={row.id:{'id':str(row.id),'title':row.title,'slug':row.slug,'category_slug':categories.get(row.category_id,'materials')} for row in db.execute(q)}
     return [by_id[uid] for uid in ids if uid in by_id]
 
 def _ids(values, limit):

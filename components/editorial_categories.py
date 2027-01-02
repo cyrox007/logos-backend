@@ -24,7 +24,22 @@ def public_category_rows(db):
     rows = db.execute(select(CATEGORY).where(CATEGORY.c.is_visible.is_(True))
                       .order_by(CATEGORY.c.sort_order, CATEGORY.c.slug)
                       .limit(CATEGORY_LIMIT+1)).mappings().all()
-    return rows if len(rows) <= CATEGORY_LIMIT else None
+    if len(rows) > CATEGORY_LIMIT:
+        return None
+    # Public visibility is inherited. A visible child beneath a hidden,
+    # missing or cyclic ancestor cannot become an independent public root.
+    children = {}
+    for row in rows:
+        children.setdefault(row['parent_id'], []).append(row['id'])
+    reachable = set()
+    pending = list(children.get(None, ()))
+    while pending:
+        uid = pending.pop()
+        if uid not in reachable:
+            reachable.add(uid)
+            pending.extend(children.get(uid, ()))
+    return [row for row in rows if row['id'] in reachable]
+
 
 def list_categories(db):
     rows = db.execute(select(CATEGORY).order_by(CATEGORY.c.sort_order, CATEGORY.c.slug).limit(CATEGORY_LIMIT+1)).mappings().all()

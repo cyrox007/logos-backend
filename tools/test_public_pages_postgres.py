@@ -50,6 +50,20 @@ class PublicPagesHTTPContract(TestCase):
         self.assertIsNone(_cover(row|{'cover_image':{'url':'/api/editor/media/private/preview'}},origin))
         self.assertIsNone(_cover(row|{'cover_image':{'url':'https://example.test/cover.png'}},origin))
 
+    def test_native_image_links_preserve_sanitized_source(self):
+        from handlers.main.public_pages import _reading_image_links
+        path = f'/api/public/v1/sites/logos/publications/{uuid4()}/images/{uuid4()}'
+        cover = f'/api/public/v1/sites/logos/categories/{uuid4()}/cover/{uuid4()}'
+        image = f'<img src="{path}" alt="A &amp; &quot;Б&quot;" loading="lazy">'
+        second = f'<img src="{cover}" alt="">'
+        linked = f'<a href="/catalog/materials/sample">{image}</a>'
+        unsafe = '<img src="/api/editor/media/private/preview"><img src="https://example.test/x.png">'
+        wrong = f'<img src="{path}?x=1"><img src="{path}" src="/unsafe">'
+        before = '<h2>Название</h2>\n<figure>' + image + '<figcaption>Текст &amp; <a href="/catalog/materials/sample">Источник</a></figcaption></figure>\n' + linked + second + unsafe + wrong
+        expected = before.replace(image, f'<a class="article-image-zoom" href="{path}" aria-label="Открыть изображение: A &amp; &quot;Б&quot;">{image}</a>', 1).replace(second, f'<a class="article-image-zoom" href="{cover}" aria-label="Открыть изображение">{second}</a>')
+        self.assertEqual(_reading_image_links(before), expected)
+        self.assertEqual(_reading_image_links(expected), expected)
+
     def test_root_rubric_menu_uses_public_taxonomy_in_settings_and_html(self):
         target=make_url(_DSN)
         self.assertEqual(target.host,'127.0.0.1')

@@ -149,7 +149,9 @@ class PrivateSources(TestCase):
         if os.environ.get('LOGOS_TEST_BACKUP_RESTORE')=='1':
             script=ScriptDirectory.from_config(Config('alembic.ini'));head=script.get_current_head()
             self.assertIn('logos_0027_private_sources',[r.revision for r in script.iterate_revisions(head,'base')])
-            with engine.connect() as c:self.assertEqual(c.scalar(text('SELECT version_num FROM alembic_version')),head)
+            with engine.connect() as c:
+                expected_heads=c.scalars(text('SELECT version_num FROM alembic_version')).all()
+            self.assertEqual(expected_heads,[head])
             restored='logos_sources_'+uuid4().hex+'_test'
             admin=create_engine(target.set(database='postgres'),isolation_level='AUTOCOMMIT')
             env={**os.environ,'PGPASSWORD':target.password or ''}
@@ -167,7 +169,7 @@ class PrivateSources(TestCase):
                             self.assertEqual((sha256(bytes(saved.private_image)).hexdigest(),saved.sha256,saved.scope,saved.owner_uid),(uploaded['sha256'],uploaded['sha256'],'research_private',owners[0]))
                             self.assertEqual(c.scalar(text("SELECT snapshot FROM research_source_revisions WHERE source_id=:id AND version=1"),{'id':source}),private)
                             self.assertEqual(c.scalar(text("SELECT snapshot FROM research_source_use_revisions WHERE use_id=:id AND version=1"),{'id':first['id']}),first)
-                            self.assertEqual(c.scalar(text("SELECT version_num FROM alembic_version")),head)
+                            self.assertEqual(c.scalars(text("SELECT version_num FROM alembic_version")).all(),expected_heads)
                     finally:clone.dispose()
                 finally:
                     with admin.connect() as c:c.exec_driver_sql('DROP DATABASE '+restored+' WITH (FORCE)')

@@ -1264,10 +1264,33 @@ def build_router(origin, editor_path=DEFAULT_EDITOR_ENTRY, *, dynamic_entry=Fals
             from urllib.parse import quote
             name,data=result
             return Response(data,media_type="application/octet-stream",headers={**_PRIVATE_HEADERS,"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),"X-Robots-Tag":"noindex, nofollow","Cross-Origin-Resource-Policy":"same-origin","Content-Security-Policy":"default-src 'none'; sandbox"})
-        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create,note_import.commit,registry_import.commit,registry_import.commit_methodology):
+        if operation in (research.create, notes.create, methodology.create_direction, methodology.create_methodology,evidence.create_source,evidence.create_use,claims.create,note_import.commit,registry_import.commit,registry_import.commit_methodology,registry_import.commit_source):
             result, created = result
             return JSONResponse(result, status_code=201 if created else 200, headers=_PRIVATE_HEADERS)
         return JSONResponse(result, headers=_PRIVATE_HEADERS)
+
+    @router.post("/source-imports/preview")
+    async def preview_private_source_import(request: Request):
+        return await research_response(request,"registry-import-create",registry_import.preview_source,body="registry-import")
+
+    @router.post("/source-imports/commit")
+    async def commit_private_source_import(request: Request):
+        return await research_response(request,"registry-import-create",registry_import.commit_source,body="registry-import")
+
+    @router.get("/source-imports")
+    async def private_source_import_receipts(request: Request):
+        return await research_response(request,"read",registry_import.list_source_receipts,query=True)
+
+    @router.get("/source-imports/{uid}")
+    async def private_source_import_receipt(request: Request,uid: str):
+        return await research_response(request,"read",registry_import.get_source_receipt,uid)
+
+    @router.get("/source-imports/{uid}/original")
+    async def private_source_import_original(request: Request,uid: str):
+        response=await research_response(request,"read",registry_import.original_source,uid)
+        response.headers["X-Robots-Tag"]="noindex, nofollow"
+        response.headers["Cross-Origin-Resource-Policy"]="same-origin"
+        return response
 
     @router.post("/methodology-imports/preview")
     async def preview_methodology_import(request: Request):
